@@ -96,8 +96,15 @@ def _bazel_cfg(rctx, name, root, sdk, seen = []):
     xclang sdk fetches into.)"""
     if name in seen:
         fail("bin/%s includes itself" % name)
+    local_msvc = rctx.getenv("XCLANG_WINDOWS_MSVC")
     lines = []
     for line in rctx.read("bin/" + name).split("\n"):
+        if local_msvc and line in [
+            "-Xclang --linker-option=/nodefaultlib:libucrt.lib",
+            "-Xclang --dependent-lib=ucrt.lib",
+        ]:
+            # Match the installed SDK, Rust and LLVM's static CRT.
+            continue
         include = line.strip().removeprefix("@") if line.strip().startswith("@") else None
         if "<CFGDIR>/../sdk/" in line or (include and ("sdk/" in include or include.endswith("-sdk.cfg"))):
             if not sdk:
@@ -205,11 +212,21 @@ def _libclang_impl(rctx):
 
     # A build of the host's own, unpacked by hand.
     local = None
-    if target == host_triple(rctx):
+    host = host_triple(rctx)
+    if target == host:
         local = rctx.getenv("XCLANG_LIBCLANG_ASAN_ROOT" if rctx.attr.asan else "XCLANG_LIBCLANG_ROOT")
+    elif TARGETS[target].libc == "msvc":
+        local = rctx.getenv("XCLANG_LIBCLANG_MSVC_ROOT")
+        if local:
+            manifest = rctx.path(local + "/lib/cmake/xclang/libclang.cmake")
+            expected = 'set(XCLANG_TARGET_TRIPLE "%s")' % target
+            if not manifest.exists or expected not in rctx.read(manifest).splitlines():
+                fail("XCLANG_LIBCLANG_MSVC_ROOT must contain the LLVM and Clang SDK for " + target)
     if local:
         _link(rctx, local)
     else:
+        if TARGETS[target].libc == "msvc":
+            fail("set XCLANG_LIBCLANG_MSVC_ROOT to an MSVC build of LLVM and Clang for " + target)
         name = "libclang-%s-%s%s.tar.xz" % (rctx.attr.version, target, variant)
         if rctx.attr.asan and name not in rctx.attr.sha256:
             fail("xclang %s has no ASan libclang for %s, only for %s" % (

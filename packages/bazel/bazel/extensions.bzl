@@ -23,7 +23,7 @@ The root module's tags fetch the vendor SDKs, accepting their license
     xclang.macos_sdk(accept_license = True)     the macOS targets off macOS
 """
 
-load(":hosts.bzl", "HOSTS")
+load(":hosts.bzl", "HOSTS", "TARGETS")
 load(":repositories.bzl", "xclang_libclang", "xclang_libclang_aliases", "xclang_machine", "xclang_option_inc", "xclang_toolchain", "xclang_xcode_sdk")
 load(":sdk.bzl", "macos_sdk", "vendor_sdks", "windows_sdk")
 load(":versions.bzl", "SHA256", "VERSION")
@@ -40,6 +40,9 @@ def _xclang_impl(mctx):
         # libclang's targets are the hosts.
         xclang_libclang(name = "libclang_" + host, target = host, version = VERSION, sha256 = SHA256)
         xclang_libclang(name = "libclang_asan_" + host, asan = True, target = host, version = VERSION, sha256 = SHA256)
+    for target, platform in TARGETS.items():
+        if platform.libc == "msvc":
+            xclang_libclang(name = "libclang_" + target, target = target, version = VERSION, sha256 = SHA256)
     xclang_libclang_aliases(name = "libclang", prefix = "libclang_", asan_prefix = "libclang_asan_")
     xclang_libclang_aliases(name = "libclang_asan", prefix = "libclang_asan_")
     xclang_option_inc(name = "llvm_option_inc", version = VERSION, sha256 = SHA256)

@@ -23,8 +23,11 @@ load(":hosts.bzl", "TARGETS", "VENDORS", "host_triple")
 _DOCS = "https://docs.clice.io/xclang/integrations/bazel#vendor-sdks"
 
 def _sdks_impl(rctx):
+    sdks = rctx.attr.sdks
+    if "windows" not in sdks and rctx.getenv("XCLANG_WINDOWS_MSVC"):
+        sdks = sorted(sdks + ["windows"])
     rctx.file("BUILD.bazel", "")
-    rctx.file("sdks.bzl", "# The vendor SDKs the root module fetches (bazel/sdk.bzl).\nSDKS = %s\n" % json.encode(rctx.attr.sdks))
+    rctx.file("sdks.bzl", "# The available vendor SDKs (bazel/sdk.bzl).\nSDKS = %s\n" % json.encode(sdks))
 
 xclang_sdks = repository_rule(
     implementation = _sdks_impl,
@@ -64,8 +67,29 @@ xclang_unsupported_toolchain(
 )
 """
 
-def _vendor_sdk_impl(rctx):
-    vendor = rctx.attr.vendor
+def _local_windows_sdk(rctx):
+    tools = rctx.getenv("XCLANG_WINDOWS_MSVC")
+    kits = rctx.getenv("XCLANG_WINDOWS_KITS")
+    version = rctx.getenv("XCLANG_WINDOWS_KITS_VERSION")
+    if not (tools or kits or version):
+        return ""
+    if not (tools and kits and version):
+        fail("the local Windows SDK requires XCLANG_WINDOWS_MSVC, XCLANG_WINDOWS_KITS and XCLANG_WINDOWS_KITS_VERSION")
+
+    toolset = rctx.path(tools).basename
+    sdk = "sdk/local"
+    rctx.symlink(tools, sdk + "/VC/Tools/MSVC/" + toolset)
+    rctx.symlink(rctx.path(kits).get_child("Include").get_child(version), sdk + "/Windows Kits/10/Include/" + version)
+    rctx.symlink(rctx.path(kits).get_child("Lib").get_child(version), sdk + "/Windows Kits/10/Lib/" + version)
+    triple = rctx.attr.arch + "-pc-windows-msvc"
+    rctx.file(sdk + "/" + triple + ".cfg", """\
+-Xmicrosoft-windows-sys-root <CFGDIR>
+-Xmicrosoft-visualc-tools-version %s
+-Xmicrosoft-windows-sdk-version %s
+""" % (toolset, version))
+    return sdk
+
+def _fetch_vendor_sdk(rctx, vendor):
     tag = "xclang.%s_sdk(accept_license = True)" % vendor
     if not rctx.attr.enabled:
         fail("the %s SDK is fetched once the root module accepts its license: %s in its MODULE.bazel (%s)" % (vendor, tag, _DOCS))
@@ -124,13 +148,19 @@ def _vendor_sdk_impl(rctx):
     # The SDK's directory, which fetch prints: for version = "latest", the
     # version Apple's catalogs list now.
     name = res.stdout.strip().splitlines()[-1].replace("\\", "/").split("/")[-1]
+    return "sdk/" + name
+
+def _vendor_sdk_impl(rctx):
+    vendor = rctx.attr.vendor
+    sdk = _local_windows_sdk(rctx) if vendor == "windows" else ""
+    if not sdk:
+        sdk = _fetch_vendor_sdk(rctx, vendor)
 
     # The toolchains' config files include sdk.cfg (bazel/repositories.bzl),
     # which names the SDK by its path from the execution root: for an MSVC
     # target, the config file the command writes into the SDK, with the
     # toolset and SDK versions, which clang does not look for in a link,
     # where the headers are not.
-    sdk = "sdk/" + name
     path = "external/%s/%s" % (rctx.name, sdk)
     if vendor == "macos":
         _unlink_cycles(rctx, rctx.path(sdk))

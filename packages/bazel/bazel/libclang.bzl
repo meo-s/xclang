@@ -252,8 +252,10 @@ def libclang_build(rctx):
         fail("%s has libraries bazel/libclang.bzl's LIBRARIES does not: %s" % (rctx.path("lib/cmake"), ", ".join(unknown)))
 
     # zlib is in the archive, or the system's (macOS).
-    zlib = rctx.path("lib/libz.a").exists
-    windows = TARGETS[rctx.attr.target].libc == "mingw"
+    target_libc = TARGETS[rctx.attr.target].libc
+    zlib_path = "lib/zlibstatic.lib" if target_libc == "msvc" else "lib/libz.a"
+    zlib = rctx.path(zlib_path).exists
+    windows = TARGETS[rctx.attr.target].os == "windows"
     rules = []
     for target, props in sorted(targets.items()):
         if props.get("TYPE") not in ("STATIC", "INTERFACE"):
@@ -279,6 +281,14 @@ def libclang_build(rctx):
                     linkopts.append("-lz")
             elif item.startswith("-"):
                 linkopts.append(item)
+            elif target_libc == "msvc" and target == "LLVMSupport" and (
+                item.endswith(":delayimp") or
+                item.endswith("-delayload:shell32.dll") or
+                item.endswith("-delayload:ole32.dll>")
+            ):
+                # shell32 and ole32 are already dependencies. Load them eagerly
+                # instead of carrying CMake's compiler-specific delay-load flags.
+                continue
             elif "$<" in item or "::" in item or "/" in item or "." in item:
                 fail("%s links %s, which is not in the archive" % (target, item))
             else:
@@ -331,10 +341,10 @@ cc_library(
         rules.append("""\
 cc_library(
     name = "zlib",
-    srcs = ["lib/libz.a"],
+    srcs = [{archive}],
     deps = [":headers"],
 )
-""")
+""".format(archive = json.encode(zlib_path)))
     if windows:
         rules.append("""\
 cc_library(
@@ -351,6 +361,7 @@ package(default_visibility = ["//visibility:public"])
 # The headers of every library, LLVM's .def and .inc files among them.
 cc_library(
     name = "headers",
+    defines = {static_defines},
     hdrs = glob(["include/**/*.h"]),
     includes = ["include"],
     textual_hdrs = glob(
@@ -370,7 +381,7 @@ filegroup(
 # assertions, RTTI, patches).
 exports_files(["lib/cmake/xclang/libclang.cmake"])
 
-""" + "\n".join(rules)
+""".format(static_defines = json.encode(["LLVM_BUILD_STATIC", "CLANG_BUILD_STATIC"] if target_libc == "msvc" else [])) + "\n".join(rules)
 
 def libclang_aliases(prefix, asan_prefix = ""):
     """The BUILD file of @libclang: an alias of each of its targets to the one
@@ -389,16 +400,15 @@ libclang_alias_targets({prefix}, {asan_prefix})
 def libclang_alias_targets(prefix, asan_prefix = ""):
     """The aliases of libclang_aliases' BUILD file. Libraries, headers and
     resource directory switch together, the ASan build's (bazel/BUILD.bazel's
-    <triple>-asan, the more specific setting) or not. Only the hosts have
-    one, not the MSVC targets: what depends on it is incompatible with
-    them."""
+    <triple>-asan, the more specific setting) or not. MSVC uses a locally
+    assembled SDK."""
     for name in LIBRARIES + _OTHERS:
         actual = {Label("//bazel:" + target): "@%s%s//:%s" % (prefix, target, name) for target in HOSTS}
         if asan_prefix:
             actual |= {Label("//bazel:%s-asan" % target): "@%s%s//:%s" % (asan_prefix, target, name) for target in HOSTS}
         for target in TARGETS:
             if target not in HOSTS:
-                actual[Label("//bazel:" + target)] = Label("//bazel:none")
+                actual[Label("//bazel:" + target)] = "@%s%s//:%s" % (prefix, target, name) if asan_prefix else Label("//bazel:none")
                 if asan_prefix:
                     actual[Label("//bazel:%s-asan" % target)] = Label("//bazel:none")
         native.alias(
