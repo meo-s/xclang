@@ -1,0 +1,561 @@
+diff --git a/clang/include/clang/AST/ASTContext.h b/clang/include/clang/AST/ASTContext.h
+index c21a907b..456cbc28 100644
+--- a/clang/include/clang/AST/ASTContext.h
++++ b/clang/include/clang/AST/ASTContext.h
+@@ -1634,6 +1634,7 @@ public:
+   /// Return the uniqued reference to the type for a pointer to
+   /// the specified type.
+   QualType getPointerType(QualType T) const;
++  QualType getPointerType(QualType T, bool Managed) const;
+   CanQualType getPointerType(CanQualType T) const {
+     return CanQualType::CreateUnsafe(getPointerType((QualType) T));
+   }
+diff --git a/clang/include/clang/AST/TypeBase.h b/clang/include/clang/AST/TypeBase.h
+index c9658775..883a240e 100644
+--- a/clang/include/clang/AST/TypeBase.h
++++ b/clang/include/clang/AST/TypeBase.h
+@@ -2061,6 +2061,12 @@ protected:
+     unsigned IsKindOf : 1;
+   };
+ 
++  class PointerTypeBitfields {
++    friend class PointerType;
++    unsigned : NumTypeBits;
++    unsigned IsManagedHandle : 1;
++  };
++
+   class ReferenceTypeBitfields {
+     friend class ReferenceType;
+ 
+@@ -2382,6 +2388,7 @@ protected:
+     BuiltinTypeBitfields BuiltinTypeBits;
+     FunctionTypeBitfields FunctionTypeBits;
+     ObjCObjectTypeBitfields ObjCObjectTypeBits;
++    PointerTypeBitfields PointerTypeBits;
+     ReferenceTypeBitfields ReferenceTypeBits;
+     KeywordWrapperBitfields KeywordWrapperBits;
+     TagTypeBitfields TagTypeBits;
+@@ -3394,22 +3401,25 @@ class PointerType : public Type, public llvm::FoldingSetNode {
+ 
+   QualType PointeeType;
+ 
+-  PointerType(QualType Pointee, QualType CanonicalPtr)
++  PointerType(QualType Pointee, QualType CanonicalPtr, bool Managed = false)
+       : Type(Pointer, CanonicalPtr, Pointee->getDependence()),
+-        PointeeType(Pointee) {}
++        PointeeType(Pointee) { PointerTypeBits.IsManagedHandle = Managed; }
+ 
+ public:
++  bool isManagedHandle() const { return PointerTypeBits.IsManagedHandle; }
+   QualType getPointeeType() const { return PointeeType; }
+ 
+   bool isSugared() const { return false; }
+   QualType desugar() const { return QualType(this, 0); }
+ 
+   void Profile(llvm::FoldingSetNodeID &ID) {
+-    Profile(ID, getPointeeType());
++    Profile(ID, getPointeeType(), isManagedHandle());
+   }
+ 
+-  static void Profile(llvm::FoldingSetNodeID &ID, QualType Pointee) {
++  static void Profile(llvm::FoldingSetNodeID &ID, QualType Pointee, bool Managed = false) {
+     ID.AddPointer(Pointee.getAsOpaquePtr());
++    if (Managed)
++      ID.AddBoolean(true);
+   }
+ 
+   static bool classof(const Type *T) { return T->getTypeClass() == Pointer; }
+diff --git a/clang/include/clang/Basic/LangOptions.h b/clang/include/clang/Basic/LangOptions.h
+index f2113162..74fd3ffc 100644
+--- a/clang/include/clang/Basic/LangOptions.h
++++ b/clang/include/clang/Basic/LangOptions.h
+@@ -540,6 +540,17 @@ public:
+   /// This list is sorted.
+   std::vector<std::string> ModuleFeatures;
+ 
++  bool hasMicrosoftComponentFeature(StringRef Name) const {
++    return llvm::is_contained(ModuleFeatures, Name);
++  }
++
++  bool hasMicrosoftComponentTypes() const {
++    for (const auto &Feature : ModuleFeatures)
++      if (Feature == "ms_cxx_cli" || Feature == "ms_cxx_cx")
++        return true;
++    return false;
++  }
++
+   /// Options for parsing comments.
+   CommentOptions CommentOpts;
+ 
+diff --git a/clang/include/clang/Sema/DeclSpec.h b/clang/include/clang/Sema/DeclSpec.h
+index 6e7f9cd6..f54a5731 100644
+--- a/clang/include/clang/Sema/DeclSpec.h
++++ b/clang/include/clang/Sema/DeclSpec.h
+@@ -1308,6 +1308,7 @@ struct DeclaratorChunk {
+     /// The type qualifiers: const/volatile/restrict/unaligned/atomic.
+     LLVM_PREFERRED_TYPE(DeclSpec::TQ)
+     unsigned TypeQuals : 5;
++    unsigned IsManagedHandle : 1;
+ 
+     /// The location of the const-qualifier, if any.
+     SourceLocation ConstQualLoc;
+@@ -1721,6 +1722,7 @@ struct DeclaratorChunk {
+     I.Loc                 = Loc;
+     new (&I.Ptr) PointerTypeInfo;
+     I.Ptr.TypeQuals       = TypeQuals;
++    I.Ptr.IsManagedHandle = false;
+     I.Ptr.ConstQualLoc    = ConstQualLoc;
+     I.Ptr.VolatileQualLoc = VolatileQualLoc;
+     I.Ptr.RestrictQualLoc = RestrictQualLoc;
+diff --git a/clang/include/clang/Sema/Sema.h b/clang/include/clang/Sema/Sema.h
+index 11550340..70582d2f 100644
+--- a/clang/include/clang/Sema/Sema.h
++++ b/clang/include/clang/Sema/Sema.h
+@@ -8630,12 +8630,24 @@ public:
+                          SourceLocation PlacementRParen,
+                          SourceRange TypeIdParens, Declarator &D,
+                          Expr *Initializer);
++  ExprResult ActOnCXXNew(SourceLocation StartLoc, bool UseGlobal,
++                         SourceLocation PlacementLParen,
++                         MultiExprArg PlacementArgs,
++                         SourceLocation PlacementRParen,
++                         SourceRange TypeIdParens, Declarator &D,
++                         Expr *Initializer, bool Managed);
+   ExprResult
+   BuildCXXNew(SourceRange Range, bool UseGlobal, SourceLocation PlacementLParen,
+               MultiExprArg PlacementArgs, SourceLocation PlacementRParen,
+               SourceRange TypeIdParens, QualType AllocType,
+               TypeSourceInfo *AllocTypeInfo, std::optional<Expr *> ArraySize,
+               SourceRange DirectInitRange, Expr *Initializer);
++  ExprResult
++  BuildCXXNew(SourceRange Range, bool UseGlobal, SourceLocation PlacementLParen,
++              MultiExprArg PlacementArgs, SourceLocation PlacementRParen,
++              SourceRange TypeIdParens, QualType AllocType,
++              TypeSourceInfo *AllocTypeInfo, std::optional<Expr *> ArraySize,
++              SourceRange DirectInitRange, Expr *Initializer, bool Managed);
+ 
+   /// Determine whether \p FD is an aligned allocation or deallocation
+   /// function that is unavailable.
+diff --git a/clang/include/clang/Serialization/ASTBitCodes.h b/clang/include/clang/Serialization/ASTBitCodes.h
+index 65fb93f8..1ddce72b 100644
+--- a/clang/include/clang/Serialization/ASTBitCodes.h
++++ b/clang/include/clang/Serialization/ASTBitCodes.h
+@@ -1188,6 +1188,7 @@ enum TypeCode {
+ #include "clang/Serialization/TypeBitCodes.def"
+ 
+   /// An ExtQualType record.
++  TYPE_MS_MANAGED_HANDLE = 250,
+   TYPE_EXT_QUAL = 1
+ };
+ 
+diff --git a/clang/lib/AST/ASTContext.cpp b/clang/lib/AST/ASTContext.cpp
+index 95a1836f..0c4286e2 100644
+--- a/clang/lib/AST/ASTContext.cpp
++++ b/clang/lib/AST/ASTContext.cpp
+@@ -3971,10 +3971,14 @@ QualType ASTContext::getComplexType(QualType T) const {
+ /// getPointerType - Return the uniqued reference to the type for a pointer to
+ /// the specified type.
+ QualType ASTContext::getPointerType(QualType T) const {
++  return getPointerType(T, false);
++}
++
++QualType ASTContext::getPointerType(QualType T, bool Managed) const {
+   // Unique pointers, to guarantee there is only one pointer of a particular
+   // structure.
+   llvm::FoldingSetNodeID ID;
+-  PointerType::Profile(ID, T);
++  PointerType::Profile(ID, T, Managed);
+ 
+   void *InsertPos = nullptr;
+   if (PointerType *PT = PointerTypes.FindNodeOrInsertPos(ID, InsertPos))
+@@ -3984,13 +3988,13 @@ QualType ASTContext::getPointerType(QualType T) const {
+   // so fill in the canonical type field.
+   QualType Canonical;
+   if (!T.isCanonical()) {
+-    Canonical = getPointerType(getCanonicalType(T));
++    Canonical = getPointerType(getCanonicalType(T), Managed);
+ 
+     // Get the new insert position for the node we care about.
+     PointerType *NewIP = PointerTypes.FindNodeOrInsertPos(ID, InsertPos);
+     assert(!NewIP && "Shouldn't be in the map!"); (void)NewIP;
+   }
+-  auto *New = new (*this, alignof(PointerType)) PointerType(T, Canonical);
++  auto *New = new (*this, alignof(PointerType)) PointerType(T, Canonical, Managed);
+   Types.push_back(New);
+   PointerTypes.InsertNode(New, InsertPos);
+   return QualType(New, 0);
+@@ -7255,6 +7259,8 @@ bool ASTContext::UnwrapSimilarTypes(QualType &T1, QualType &T2,
+   const auto *T1PtrType = T1->getAs<PointerType>();
+   const auto *T2PtrType = T2->getAs<PointerType>();
+   if (T1PtrType && T2PtrType) {
++    if (T1PtrType->isManagedHandle() != T2PtrType->isManagedHandle())
++      return false;
+     T1 = T1PtrType->getPointeeType();
+     T2 = T2PtrType->getPointeeType();
+     return true;
+diff --git a/clang/lib/AST/TypePrinter.cpp b/clang/lib/AST/TypePrinter.cpp
+index e8fbffb9..d5deb84b 100644
+--- a/clang/lib/AST/TypePrinter.cpp
++++ b/clang/lib/AST/TypePrinter.cpp
+@@ -409,7 +409,7 @@ void TypePrinter::printPointerBefore(const PointerType *T, raw_ostream &OS) {
+   // FIXME: this should include vectors, but vectors use attributes I guess.
+   if (isa<ArrayType>(T->getPointeeType()))
+     OS << '(';
+-  OS << '*';
++  OS << (T->isManagedHandle() ? '^' : '*');
+ }
+ 
+ void TypePrinter::printPointerAfter(const PointerType *T, raw_ostream &OS) {
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index db7893c5..16eb4aa7 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -8818,6 +8818,25 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
+                            ArgStringList &CmdArgs) const {
+   bool isNVPTX = getToolChain().getTriple().isNVPTX();
+ 
++  // Component extensions in this frontend are for source analysis.
++  if (types::isCXX(InputType) && Args.hasArg(options::OPT_fsyntax_only)) {
++    if (const Arg *A = Args.getLastArg(options::OPT__SLASH_clr)) {
++      StringRef Value = A->getValue();
++      if (Value.empty() || Value == ":netcore") {
++        CmdArgs.append({"-fmodule-feature", "ms_cxx_cli", "-D_MANAGED=1",
++                        "-D__cplusplus_cli=200406L"});
++        A->claim();
++      }
++    }
++    if (const Arg *A = Args.getLastArg(options::OPT__SLASH_ZW)) {
++      if (StringRef(A->getValue()).empty()) {
++        CmdArgs.append({"-fmodule-feature", "ms_cxx_cx",
++                        "-D__cplusplus_winrt=201009L"});
++        A->claim();
++      }
++    }
++  }
++
+   ProcessVSRuntimeLibrary(getToolChain(), Args, CmdArgs);
+ 
+   if (Arg *ShowIncludes =
+diff --git a/clang/lib/Parse/ParseDecl.cpp b/clang/lib/Parse/ParseDecl.cpp
+index 03ff29d3..35ed1e8d 100644
+--- a/clang/lib/Parse/ParseDecl.cpp
++++ b/clang/lib/Parse/ParseDecl.cpp
+@@ -3426,6 +3426,29 @@ void Parser::ParseDeclarationSpecifiers(
+ 
+     SourceLocation Loc = Tok.getLocation();
+ 
++    if (getLangOpts().hasMicrosoftComponentTypes() && !DS.hasTypeSpecifier()) {
++      unsigned I = Tok.isOneOf(tok::kw_public, tok::kw_private) ? 1 : 0;
++      const Token &Head = I ? GetLookAheadToken(I) : Tok;
++      const IdentifierInfo *II = Head.is(tok::identifier) ? Head.getIdentifierInfo() : nullptr;
++      if (II && (II->isStr("ref") || II->isStr("value") || II->isStr("interface")) &&
++          GetLookAheadToken(I + 1).isOneOf(tok::kw_class, tok::kw_struct)) {
++        std::string Annotation = "ms_" + II->getName().str();
++        if (I)
++          ConsumeToken();
++        ConsumeToken();
++        auto Kind = Tok.getKind();
++        auto ClassLoc = ConsumeToken();
++        ParsedAttributes Attributes(AttrFactory);
++        ParseClassSpecifier(Kind, ClassLoc, DS, TemplateInfo, AS, EnteringContext,
++                            DSContext, Attributes);
++        if (DeclSpec::isDeclRep(DS.getTypeSpecType()))
++          if (Decl *Record = DS.getRepAsDecl())
++            Record->addAttr(AnnotateAttr::CreateImplicit(Actions.Context, Annotation,
++                                                         nullptr, 0));
++        continue;
++      }
++    }
++
+     // Helper for image types in OpenCL.
+     auto handleOpenCLImageKW = [&] (StringRef Ext, TypeSpecifierType ImageTypeSpec) {
+       // Check if the image type is supported and otherwise turn the keyword into an identifier
+@@ -6595,15 +6618,15 @@ void Parser::ParseDeclaratorInternal(Declarator &D,
+     // Recursively parse the declarator.
+     Actions.runWithSufficientStackSpace(
+         D.getBeginLoc(), [&] { ParseDeclaratorInternal(D, DirectDeclParser); });
+-    if (Kind == tok::star)
+-      // Remember that we parsed a pointer type, and remember the type-quals.
+-      D.AddTypeInfo(DeclaratorChunk::getPointer(
++    if (Kind == tok::star || getLangOpts().hasMicrosoftComponentTypes()) {
++      auto Chunk = DeclaratorChunk::getPointer(
+                         DS.getTypeQualifiers(), Loc, DS.getConstSpecLoc(),
+                         DS.getVolatileSpecLoc(), DS.getRestrictSpecLoc(),
+                         DS.getAtomicSpecLoc(), DS.getUnalignedSpecLoc(),
+-                        DS.getOverflowBehaviorLoc(), DS.isWrapSpecified()),
+-                    std::move(DS.getAttributes()), SourceLocation());
+-    else
++                        DS.getOverflowBehaviorLoc(), DS.isWrapSpecified());
++      Chunk.Ptr.IsManagedHandle = Kind == tok::caret;
++      D.AddTypeInfo(Chunk, std::move(DS.getAttributes()), SourceLocation());
++    } else
+       // Remember that we parsed a Block type, and remember the type-quals.
+       D.AddTypeInfo(
+           DeclaratorChunk::getBlockPointer(DS.getTypeQualifiers(), Loc),
+diff --git a/clang/lib/Parse/ParseExpr.cpp b/clang/lib/Parse/ParseExpr.cpp
+index 74209f57..c9f4e972 100644
+--- a/clang/lib/Parse/ParseExpr.cpp
++++ b/clang/lib/Parse/ParseExpr.cpp
+@@ -887,6 +887,16 @@ Parser::ParseCastExpression(CastParseKind ParseKind, bool isAddressOfOperand,
+                                NotPrimaryExpression);
+ 
+   case tok::identifier:
++    if ((Tok.getIdentifierInfo()->isStr("gcnew") &&
++         getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cli")) ||
++        (Tok.getIdentifierInfo()->isStr("ref") && NextToken().is(tok::kw_new) &&
++         getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx"))) {
++      if (NotPrimaryExpression)
++        *NotPrimaryExpression = true;
++      Res = ParseCXXNewExpression(false, Tok.getLocation());
++      AllowSuffix = false;
++      break;
++    }
+   ParseIdentifier: {    // primary-expression: identifier
+                         // unqualified-id: identifier
+                         // constant: enumeration-constant
+diff --git a/clang/lib/Parse/ParseExprCXX.cpp b/clang/lib/Parse/ParseExprCXX.cpp
+index 6b8ab6ce..412ae384 100644
+--- a/clang/lib/Parse/ParseExprCXX.cpp
++++ b/clang/lib/Parse/ParseExprCXX.cpp
+@@ -2839,7 +2839,10 @@ bool Parser::ParseUnqualifiedId(CXXScopeSpec &SS, ParsedType ObjectType,
+ 
+ ExprResult
+ Parser::ParseCXXNewExpression(bool UseGlobal, SourceLocation Start) {
+-  assert(Tok.is(tok::kw_new) && "expected 'new' token");
++  bool Managed = Tok.is(tok::identifier);
++  if (Managed && Tok.getIdentifierInfo()->isStr("ref"))
++    ConsumeToken();
++  assert((Managed || Tok.is(tok::kw_new)) && "expected allocation keyword");
+   ConsumeToken();   // Consume 'new'
+ 
+   // A '(' now can be a new-placement or the '(' wrapping the type-id in the
+@@ -2966,7 +2969,7 @@ Parser::ParseCXXNewExpression(bool UseGlobal, SourceLocation Start) {
+ 
+   return Actions.ActOnCXXNew(Start, UseGlobal, PlacementLParen,
+                              PlacementArgs, PlacementRParen,
+-                             TypeIdParens, DeclaratorInfo, Initializer.get());
++                             TypeIdParens, DeclaratorInfo, Initializer.get(), Managed);
+ }
+ 
+ void Parser::ParseDirectNewDeclarator(Declarator &D) {
+diff --git a/clang/lib/Sema/SemaExprCXX.cpp b/clang/lib/Sema/SemaExprCXX.cpp
+index 7f6e0f54..329c22b1 100644
+--- a/clang/lib/Sema/SemaExprCXX.cpp
++++ b/clang/lib/Sema/SemaExprCXX.cpp
+@@ -2032,6 +2032,15 @@ Sema::ActOnCXXNew(SourceLocation StartLoc, bool UseGlobal,
+                   SourceLocation PlacementLParen, MultiExprArg PlacementArgs,
+                   SourceLocation PlacementRParen, SourceRange TypeIdParens,
+                   Declarator &D, Expr *Initializer) {
++  return ActOnCXXNew(StartLoc, UseGlobal, PlacementLParen, PlacementArgs,
++                     PlacementRParen, TypeIdParens, D, Initializer, false);
++}
++
++ExprResult
++Sema::ActOnCXXNew(SourceLocation StartLoc, bool UseGlobal,
++                  SourceLocation PlacementLParen, MultiExprArg PlacementArgs,
++                  SourceLocation PlacementRParen, SourceRange TypeIdParens,
++                  Declarator &D, Expr *Initializer, bool Managed) {
+   std::optional<Expr *> ArraySize;
+   // If the specified type is an array, unwrap it and save the expression.
+   if (D.getNumTypeObjects() > 0 &&
+@@ -2096,7 +2105,7 @@ Sema::ActOnCXXNew(SourceLocation StartLoc, bool UseGlobal,
+   return BuildCXXNew(SourceRange(StartLoc, D.getEndLoc()), UseGlobal,
+                      PlacementLParen, PlacementArgs, PlacementRParen,
+                      TypeIdParens, AllocType, TInfo, ArraySize, DirectInitRange,
+-                     Initializer);
++                     Initializer, Managed);
+ }
+ 
+ static bool isLegalArrayNewInitializer(CXXNewInitializationStyle Style,
+@@ -2157,6 +2166,19 @@ ExprResult Sema::BuildCXXNew(SourceRange Range, bool UseGlobal,
+                              TypeSourceInfo *AllocTypeInfo,
+                              std::optional<Expr *> ArraySize,
+                              SourceRange DirectInitRange, Expr *Initializer) {
++  return BuildCXXNew(Range, UseGlobal, PlacementLParen, PlacementArgs,
++                     PlacementRParen, TypeIdParens, AllocType, AllocTypeInfo,
++                     ArraySize, DirectInitRange, Initializer, false);
++}
++
++ExprResult Sema::BuildCXXNew(SourceRange Range, bool UseGlobal,
++                             SourceLocation PlacementLParen,
++                             MultiExprArg PlacementArgs,
++                             SourceLocation PlacementRParen,
++                             SourceRange TypeIdParens, QualType AllocType,
++                             TypeSourceInfo *AllocTypeInfo,
++                             std::optional<Expr *> ArraySize,
++                             SourceRange DirectInitRange, Expr *Initializer, bool Managed) {
+   SourceRange TypeRange = AllocTypeInfo->getTypeLoc().getSourceRange();
+   SourceLocation StartLoc = Range.getBegin();
+ 
+@@ -2293,7 +2315,7 @@ ExprResult Sema::BuildCXXNew(SourceRange Range, bool UseGlobal,
+                                     AllocType->getObjCARCImplicitLifetime());
+   }
+ 
+-  QualType ResultType = Context.getPointerType(AllocType);
++  QualType ResultType = Context.getPointerType(AllocType, Managed);
+ 
+   if (ArraySize && *ArraySize &&
+       (*ArraySize)->getType()->isNonOverloadPlaceholderType()) {
+@@ -2454,7 +2476,7 @@ ExprResult Sema::BuildCXXNew(SourceRange Range, bool UseGlobal,
+   SourceRange AllocationParameterRange = Range;
+   if (PlacementLParen.isValid() && PlacementRParen.isValid())
+     AllocationParameterRange = SourceRange(PlacementLParen, PlacementRParen);
+-  if (!AllocType->isDependentType() &&
++  if (!Managed && !AllocType->isDependentType() &&
+       !Expr::hasAnyTypeDependentArguments(PlacementArgs) &&
+       FindAllocationFunctions(StartLoc, AllocationParameterRange, Scope, Scope,
+                               AllocType, ArraySize.has_value(), IAP,
+diff --git a/clang/lib/Sema/SemaOverload.cpp b/clang/lib/Sema/SemaOverload.cpp
+index eafda321..e660f122 100644
+--- a/clang/lib/Sema/SemaOverload.cpp
++++ b/clang/lib/Sema/SemaOverload.cpp
+@@ -3053,6 +3053,10 @@ bool Sema::IsPointerConversion(Expr *From, QualType FromType, QualType ToType,
+                                QualType& ConvertedType,
+                                bool &IncompatibleObjC) {
+   IncompatibleObjC = false;
++  if (const auto *Source = FromType->getAs<PointerType>())
++    if (const auto *Target = ToType->getAs<PointerType>())
++      if (Source->isManagedHandle() != Target->isManagedHandle())
++        return false;
+   if (isObjCPointerConversion(FromType, ToType, ConvertedType,
+                               IncompatibleObjC))
+     return true;
+diff --git a/clang/lib/Sema/SemaType.cpp b/clang/lib/Sema/SemaType.cpp
+index 3f0a7304..a1249aea 100644
+--- a/clang/lib/Sema/SemaType.cpp
++++ b/clang/lib/Sema/SemaType.cpp
+@@ -1834,6 +1834,18 @@ static QualType deduceOpenCLPointeeAddrSpace(Sema &S, QualType PointeeType) {
+   return PointeeType;
+ }
+ 
++static bool isMicrosoftReferenceRecord(QualType T) {
++  const auto *Record = T->getAsCXXRecordDecl();
++  if (!Record)
++    return false;
++  for (const auto *Redecl : Record->redecls())
++    for (const auto *Attr : Redecl->specific_attrs<AnnotateAttr>())
++      if (Attr->getAnnotation() == "ms_ref" ||
++          Attr->getAnnotation() == "ms_interface")
++        return true;
++  return false;
++}
++
+ QualType Sema::BuildPointerType(QualType T,
+                                 SourceLocation Loc, DeclarationName Entity) {
+   if (T->isReferenceType()) {
+@@ -4770,7 +4782,17 @@ static TypeSourceInfo *GetFullTypeForDeclarator(TypeProcessingState &state,
+         }
+       }
+ 
+-      T = S.BuildPointerType(T, DeclType.Loc, Name);
++      if (LangOpts.hasMicrosoftComponentTypes() && !DeclType.Ptr.IsManagedHandle &&
++          isMicrosoftReferenceRecord(T)) {
++        unsigned ID = S.getDiagnostics().getCustomDiagID(
++            DiagnosticsEngine::Error, "cannot form a native pointer to reference type %0");
++        S.Diag(DeclType.Loc, ID) << T;
++        D.setInvalidType(true);
++      }
++      if (LangOpts.hasMicrosoftComponentTypes() && DeclType.Ptr.IsManagedHandle)
++        T = Context.getPointerType(T, true);
++      else
++        T = S.BuildPointerType(T, DeclType.Loc, Name);
+       if (DeclType.Ptr.TypeQuals)
+         T = S.BuildQualifiedType(T, DeclType.Loc, DeclType.Ptr.TypeQuals);
+       if (DeclType.Ptr.OverflowBehaviorLoc.isValid()) {
+diff --git a/clang/lib/Serialization/ASTReader.cpp b/clang/lib/Serialization/ASTReader.cpp
+index f0dd90fd..da0c99e2 100644
+--- a/clang/lib/Serialization/ASTReader.cpp
++++ b/clang/lib/Serialization/ASTReader.cpp
+@@ -7423,6 +7423,8 @@ QualType ASTReader::readTypeRecord(TypeID ID) {
+     Error(Code.takeError());
+     return QualType();
+   }
++  if (Code.get() == TYPE_MS_MANAGED_HANDLE)
++    return Context.getPointerType(Record.readQualType(), true);
+   if (Code.get() == TYPE_EXT_QUAL) {
+     QualType baseType = Record.readQualType();
+     Qualifiers quals = Record.readQualifiers();
+diff --git a/clang/lib/Serialization/ASTWriter.cpp b/clang/lib/Serialization/ASTWriter.cpp
+index b64cbf5e..bbf0fde0 100644
+--- a/clang/lib/Serialization/ASTWriter.cpp
++++ b/clang/lib/Serialization/ASTWriter.cpp
+@@ -309,6 +309,10 @@ public:
+     }
+ 
+     const Type *typePtr = T.getTypePtr();
++    if (const auto *PT = dyn_cast<PointerType>(typePtr); PT && PT->isManagedHandle()) {
++      BasicWriter.writeQualType(PT->getPointeeType());
++      return BasicWriter.Emit(TYPE_MS_MANAGED_HANDLE);
++    }
+     serialization::AbstractTypeWriter<ASTRecordWriter> atw(BasicWriter);
+     atw.write(typePtr);
+     return BasicWriter.Emit(getTypeCodeForTypeClass(typePtr->getTypeClass()),
+diff --git a/clang/test/SemaCXX/msvc-component-types.cpp b/clang/test/SemaCXX/msvc-component-types.cpp
+new file mode 100644
+--- /dev/null
++++ b/clang/test/SemaCXX/msvc-component-types.cpp
+@@ -0,0 +1,37 @@
++// RUN: %clang_cc1 -std=c++20 -fms-compatibility -fmodule-feature ms_cxx_cli -DCLI -verify %s
++// RUN: %clang_cc1 -std=c++20 -fms-compatibility -fmodule-feature ms_cxx_cx -verify %s
++namespace Lib {
++public interface class Interface {};
++public value struct Value { int n; };
++ref class Item {
++  int size_;
++public:
++  Item(int n) : size_(n) {}
++  int GetSize() { return size_; }
++};
++}
++#ifdef CLI
++#define ALLOC gcnew
++#else
++#define ALLOC ref new
++#endif
++Lib::Item^ make() {
++  auto item = ALLOC Lib::Item(3);
++  static_assert(__is_same(decltype(item), Lib::Item^));
++  static_assert(!__is_same(decltype(item), int*));
++  return item;
++}
++int size() { return make()->GetSize(); }
++void take(int*);
++void take(Lib::Item^);
++void dispatch(Lib::Item^ h, int* p) { take(h); take(p); }
++#ifdef CLI
++void boxed(Lib::Value^);
++void boxed(Lib::Value*);
++void distinguish(Lib::Value^ h, Lib::Value* p) { boxed(h); boxed(p); }
++static_assert(!__is_same(Lib::Value^, Lib::Value*));
++#endif
++void reject(Lib::Item^ h) {
++  int* p = h; // expected-error {{cannot initialize}}
++  Lib::Item* invalid; // expected-error {{cannot form a native pointer}}
++}
+diff --git a/clang/test/PCH/msvc-component-handle.cpp b/clang/test/PCH/msvc-component-handle.cpp
+new file mode 100644
+--- /dev/null
++++ b/clang/test/PCH/msvc-component-handle.cpp
+@@ -0,0 +1,13 @@
++// RUN: %clang_cc1 -std=c++20 -fms-compatibility -fmodule-feature ms_cxx_cli -DHEADER -x c++-header -emit-pch -o %t %s
++// RUN: %clang_cc1 -std=c++20 -fms-compatibility -fmodule-feature ms_cxx_cli -include-pch %t -verify %s
++// expected-no-diagnostics
++#if defined(HEADER)
++#undef HEADER
++public ref struct Item { int size; };
++using Handle = Item^;
++Handle make();
++#else
++static_assert(__is_same(decltype(make()), Item^));
++static_assert(!__is_same(decltype(make()), int*));
++int read() { return make()->size; }
++#endif
+diff --git a/clang/test/SemaCXX/msvc-component-native-mode.cpp b/clang/test/SemaCXX/msvc-component-native-mode.cpp
+new file mode 100644
+--- /dev/null
++++ b/clang/test/SemaCXX/msvc-component-native-mode.cpp
+@@ -0,0 +1,4 @@
++// RUN: %clang_cc1 -std=c++20 -fms-compatibility -verify %s
++// expected-no-diagnostics
++int ref, value, interface, gcnew;
++int native() { return (ref ^ value) + interface + gcnew; }

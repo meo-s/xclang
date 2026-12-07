@@ -1,0 +1,668 @@
+diff --git a/clang/lib/AST/ComputeDependence.cpp b/clang/lib/AST/ComputeDependence.cpp
+index 33348afe94f07e0f5a0492a48d079e8ee86e0d66..8603dc598c7943550ab64d818c7062affb6ce6d2 100644
+--- a/clang/lib/AST/ComputeDependence.cpp
++++ b/clang/lib/AST/ComputeDependence.cpp
+@@ -822,7 +822,7 @@ clang::computeDependence(OverloadExpr *E, bool KnownDependent,
+ }
+ 
+ ExprDependence clang::computeDependence(DependentScopeDeclRefExpr *E) {
+-  auto D = ExprDependence::TypeValue;
++  auto D = ExprDependence::TypeValueInstantiation;
+   D |= getDependenceInExpr(E->getNameInfo());
+   D |= toExprDependence(E->getQualifier().getDependence());
+   for (const auto &A : E->template_arguments())
+diff --git a/clang/lib/Lex/PPDirectives.cpp b/clang/lib/Lex/PPDirectives.cpp
+index c161f6a03593e40fd12e85e72321f0e79945d52d..c4679473192675f4abb94a8b0d0bf971cd9fb2c5 100644
+--- a/clang/lib/Lex/PPDirectives.cpp
++++ b/clang/lib/Lex/PPDirectives.cpp
+@@ -2172,6 +2172,54 @@ Preprocessor::getIncludeNextStart(const Token &IncludeNextTok) const {
+   return {Lookup, LookupFromFile};
+ }
+ 
++static bool prepareMicrosoftTypeLibraryImport(Preprocessor &PP,
++                                              Token &FilenameTok,
++                                              SourceLocation &EndLoc) {
++  bool ImplementationOnly = false;
++  unsigned Depth = 0;
++  Token Tok;
++  for (PP.Lex(Tok); Tok.isNot(tok::eod); PP.Lex(Tok)) {
++    if (Tok.is(tok::l_paren))
++      ++Depth;
++    else if (Tok.is(tok::r_paren) && Depth)
++      --Depth;
++    else if (!Depth && Tok.is(tok::identifier) &&
++             Tok.getIdentifierInfo()->isStr("implementation_only"))
++      ImplementationOnly = true;
++  }
++  EndLoc = Tok.getLocation();
++
++  SmallString<128> Spelling;
++  StringRef Filename = PP.getSpelling(FilenameTok, Spelling);
++  PP.GetIncludeFilenameSpelling(FilenameTok.getLocation(), Filename);
++  if (Filename.empty())
++    return false;
++  if (Filename.starts_with_insensitive("progid:") ||
++      Filename.starts_with_insensitive("libid:")) {
++    PP.Diag(FilenameTok, PP.getDiagnostics().getCustomDiagID(
++                             DiagnosticsEngine::Error,
++                             "cannot resolve registry-based MSVC #import '%0' "
++                             "to a generated header")) << Filename;
++    return false;
++  }
++  Filename.consume_front_insensitive("file:");
++
++  SmallString<256> Path;
++  for (StringRef Feature : PP.getLangOpts().ModuleFeatures)
++    if (Feature.consume_front("ms_tlh_dir=")) {
++      Path = Feature;
++      break;
++    }
++  llvm::sys::path::append(
++      Path, llvm::sys::path::filename(Filename, llvm::sys::path::Style::windows));
++  llvm::sys::path::replace_extension(Path, ImplementationOnly ? "tli" : "tlh");
++  PP.getFileManager().makeAbsolutePath(Path);
++  SourceLocation Loc = FilenameTok.getLocation();
++  FilenameTok.setFlagValue(Token::NeedsCleaning, false);
++  PP.CreateString(("\"" + Path + "\"").str(), FilenameTok, Loc, Loc);
++  return true;
++}
++
+ /// HandleIncludeDirective - The "\#include" tokens have just been read, read
+ /// the file to be included from the lexer, then include it!  This is a common
+ /// routine with functionality shared between \#include, \#include_next and
+@@ -2206,8 +2254,16 @@ void Preprocessor::HandleIncludeDirective(SourceLocation HashLoc,
+   // that we allow macros that expand to nothing after the filename, because
+   // this falls into the category of "#include pp-tokens new-line" specified
+   // in C99 6.10.2p4.
+-  SourceLocation EndLoc =
+-      CheckEndOfDirective(IncludeTok.getIdentifierInfo()->getNameStart(), true);
++  SourceLocation EndLoc;
++  if (!LangOpts.ObjC &&
++      IncludeTok.getIdentifierInfo()->getPPKeywordID() == tok::pp_import &&
++      LangOpts.hasMicrosoftComponentFeature("ms_native_cl")) {
++    if (!prepareMicrosoftTypeLibraryImport(*this, FilenameTok, EndLoc))
++      return;
++  } else {
++    EndLoc = CheckEndOfDirective(IncludeTok.getIdentifierInfo()->getNameStart(),
++                                 true);
++  }
+ 
+   auto Action = HandleHeaderIncludeOrImport(HashLoc, IncludeTok, FilenameTok,
+                                             EndLoc, LookupFrom, LookupFromFile);
+@@ -2887,6 +2943,8 @@ void Preprocessor::HandleMicrosoftImportDirective(Token &Tok) {
+ void Preprocessor::HandleImportDirective(SourceLocation HashLoc,
+                                          Token &ImportTok) {
+   if (!LangOpts.ObjC) {  // #import is standard for ObjC.
++    if (LangOpts.hasMicrosoftComponentFeature("ms_native_cl"))
++      return HandleIncludeDirective(HashLoc, ImportTok);
+     if (LangOpts.MSVCCompat)
+       return HandleMicrosoftImportDirective(ImportTok);
+     Diag(ImportTok, diag::ext_pp_import_directive);
+diff --git a/clang/lib/Sema/SemaExpr.cpp b/clang/lib/Sema/SemaExpr.cpp
+index 606a9c86ceb3cb0ad2f027f15e76208bcc89f367..039dd71a84f1df4ba34c5a05a4a944d921412707 100644
+--- a/clang/lib/Sema/SemaExpr.cpp
++++ b/clang/lib/Sema/SemaExpr.cpp
+@@ -2823,6 +2823,17 @@ recoverFromMSUnqualifiedLookup(Sema &S, ASTContext &Context,
+       TemplateArgs);
+ }
+ 
++static bool isNamespaceOrGlobalQualifier(NestedNameSpecifier Qualifier) {
++  return Qualifier.getKind() == NestedNameSpecifier::Kind::Namespace ||
++         Qualifier.getKind() == NestedNameSpecifier::Kind::Global;
++}
++
++static bool shouldDeferMicrosoftQualifiedCallLookup(const Sema &S) {
++  return S.getLangOpts().hasMicrosoftComponentFeature("ms_permissive_lookup") &&
++         S.CurContext->isDependentContext() &&
++         S.getCurFunctionDecl(/*AllowLambda=*/true);
++}
++
+ ExprResult Sema::ActOnIdExpression(Scope *S, CXXScopeSpec &SS,
+                                    SourceLocation TemplateKWLoc,
+                                    UnqualifiedId &Id, bool HasTrailingLParen,
+@@ -2926,6 +2937,16 @@ ExprResult Sema::ActOnIdExpression(Scope *S, CXXScopeSpec &SS,
+   // argument-dependent lookup.
+   bool ADL = UseArgumentDependentLookup(SS, R, HasTrailingLParen);
+ 
++  if (SS.isValid() && HasTrailingLParen &&
++      shouldDeferMicrosoftQualifiedCallLookup(*this)) {
++    // Qualified namespace lookup can gain overloads before instantiation.
++    bool CanAddOverloads =
++        isNamespaceOrGlobalQualifier(SS.getScopeRep()) &&
++        (R.isOverloadedResult() || R.getAsSingle<FunctionDecl>());
++    if (R.empty() || CanAddOverloads)
++      return BuildDependentDeclRefExpr(SS, TemplateKWLoc, NameInfo, TemplateArgs);
++  }
++
+   if (R.empty() && !ADL) {
+     if (SS.isEmpty() && getLangOpts().MSVCCompat) {
+       if (Expr *E = recoverFromMSUnqualifiedLookup(*this, Context, NameInfo,
+@@ -6764,11 +6785,58 @@ static void DiagnosedUnqualifiedCallsToStdFunctions(Sema &S,
+       << FixItHint::CreateInsertion(DRE->getLocation(), "std::");
+ }
+ 
++static Expr *deferMicrosoftQualifiedCallee(ASTContext &Context, Expr *Callee) {
++  if (auto *Parens = dyn_cast<ParenExpr>(Callee)) {
++    if (Expr *SubExpr =
++            deferMicrosoftQualifiedCallee(Context, Parens->getSubExpr()))
++      return new (Context)
++          ParenExpr(Parens->getLParen(), Parens->getRParen(), SubExpr);
++    return nullptr;
++  }
++
++  if (auto *Address = dyn_cast<UnaryOperator>(Callee);
++      Address && Address->getOpcode() == UO_AddrOf) {
++    if (Expr *SubExpr =
++            deferMicrosoftQualifiedCallee(Context, Address->getSubExpr()))
++      return UnaryOperator::Create(
++          Context, SubExpr, UO_AddrOf, Context.DependentTy,
++          Address->getValueKind(), Address->getObjectKind(),
++          Address->getOperatorLoc(), Address->canOverflow(),
++          Address->getFPOptionsOverride());
++    return nullptr;
++  }
++
++  auto DeferReference = [&](auto *Reference) -> Expr * {
++    if (!isNamespaceOrGlobalQualifier(Reference->getQualifier()))
++      return nullptr;
++
++    TemplateArgumentListInfo TemplateArgs;
++    Reference->copyTemplateArgumentsInto(TemplateArgs);
++    return DependentScopeDeclRefExpr::Create(
++        Context, Reference->getQualifierLoc(),
++        Reference->getTemplateKeywordLoc(), Reference->getNameInfo(),
++        Reference->hasExplicitTemplateArgs() ? &TemplateArgs : nullptr);
++  };
++
++  if (auto *Reference = dyn_cast<DeclRefExpr>(Callee);
++      Reference && isa<FunctionDecl>(Reference->getDecl()))
++    return DeferReference(Reference);
++  if (auto *Lookup = dyn_cast<UnresolvedLookupExpr>(Callee))
++    return DeferReference(Lookup);
++  return nullptr;
++}
++
+ ExprResult Sema::ActOnCallExpr(Scope *Scope, Expr *Fn, SourceLocation LParenLoc,
+                                MultiExprArg ArgExprs, SourceLocation RParenLoc,
+                                Expr *ExecConfig) {
++  // A parenthesized callee reaches lookup before the parser sees the call.
++  Expr *Callee = Fn;
++  if (isa<ParenExpr>(Fn) && shouldDeferMicrosoftQualifiedCallLookup(*this))
++    if (Expr *Deferred = deferMicrosoftQualifiedCallee(Context, Fn))
++      Callee = Deferred;
++
+   ExprResult Call =
+-      BuildCallExpr(Scope, Fn, LParenLoc, ArgExprs, RParenLoc, ExecConfig,
++      BuildCallExpr(Scope, Callee, LParenLoc, ArgExprs, RParenLoc, ExecConfig,
+                     /*IsExecConfig=*/false, /*AllowRecovery=*/true);
+   if (Call.isInvalid())
+     return Call;
+@@ -13430,7 +13498,8 @@ QualType Sema::CheckCompareOperands(ExprResult &LHS, ExprResult &RHS,
+       // since users tend to want to compare addresses.
+     } else if ((LHSIsNull && LHSType->isIntegerType()) ||
+                (RHSIsNull && RHSType->isIntegerType())) {
+-      if (IsOrdered) {
++      if (IsOrdered && !(getLangOpts().CPlusPlus &&
++                         getLangOpts().hasMicrosoftComponentFeature("ms_native_cl"))) {
+         isError = getLangOpts().CPlusPlus;
+         DiagID =
+           isError ? diag::err_typecheck_ordered_comparison_of_pointer_and_zero
+diff --git a/clang/lib/Sema/SemaInit.cpp b/clang/lib/Sema/SemaInit.cpp
+index 09d9f1eabd058f4a3dc1ea1ab5bbed01c638b97b..e8ad614de078dc9ee8facceaaf39091fbd8622f1 100644
+--- a/clang/lib/Sema/SemaInit.cpp
++++ b/clang/lib/Sema/SemaInit.cpp
+@@ -5596,8 +5596,12 @@ static void TryReferenceInitializationCore(Sema &S,
+   //       shall be an rvalue reference.
+   //       For address spaces, we interpret this to mean that an addr space
+   //       of a reference "cv1 T1" is a superset of addr space of "cv2 T2".
++  bool BindClassRvalue =
++      InitCategory.isRValue() && T2->isRecordType() &&
++      RefRelationship == Sema::Ref_Compatible &&
++      S.getLangOpts().hasMicrosoftComponentFeature("ms_relaxed_reference_binding");
+   if (isLValueRef &&
+-      !(T1Quals.hasConst() && !T1Quals.hasVolatile() &&
++      !((T1Quals.hasConst() || BindClassRvalue) && !T1Quals.hasVolatile() &&
+         T1Quals.isAddressSpaceSupersetOf(T2Quals, S.getASTContext()))) {
+     if (S.Context.getCanonicalType(T2) == S.Context.OverloadTy)
+       Sequence.SetFailed(InitializationSequence::FK_AddressOfOverloadFailed);
+@@ -6219,6 +6223,7 @@ static void TryOrBuildParenListInitialization(
+ /// which enumerates all conversion functions and performs overload resolution
+ /// to select the best.
+ static void TryUserDefinedConversion(Sema &S,
++                                     const InitializedEntity &Entity,
+                                      QualType DestType,
+                                      const InitializationKind &Kind,
+                                      Expr *Initializer,
+@@ -6307,8 +6312,20 @@ static void TryUserDefinedConversion(Sema &S,
+ 
+   // Perform overload resolution. If it fails, return the failed result.
+   OverloadCandidateSet::iterator Best;
+-  if (OverloadingResult Result
+-        = CandidateSet.BestViableFunction(S, DeclLoc, Best)) {
++  OverloadingResult Result = CandidateSet.BestViableFunction(S, DeclLoc, Best);
++  if (Result == OR_No_Viable_Function &&
++      Kind.getKind() == InitializationKind::IK_Copy &&
++      !Entity.isParamOrTemplateParamKind() && DestType->isRecordType() &&
++      S.getLangOpts().hasMicrosoftComponentFeature("ms_permissive_conversions") &&
++      S.isCompleteType(DeclLoc, DestType)) {
++    Result = ResolveConstructorOverload(
++        S, DeclLoc, MultiExprArg(&Initializer, 1), CandidateSet, DestType,
++        S.LookupConstructors(DestType->castAsCXXRecordDecl()), Best,
++        /*CopyInitializing=*/true, /*AllowExplicit=*/false,
++        /*OnlyListConstructors=*/false, /*IsListInit=*/false,
++        /*RequireActualConstructor=*/true);
++  }
++  if (Result) {
+     Sequence.SetOverloadFailure(
+         InitializationSequence::FK_UserConversionOverloadFailed, Result);
+ 
+@@ -6980,7 +6997,7 @@ void InitializationSequence::InitializeFrom(Sema &S,
+       //       described in 13.3.1.4, and the best one is chosen through
+       //       overload resolution (13.3).
+       assert(Initializer && "Initializer must be non-null");
+-      TryUserDefinedConversion(S, DestType, Kind, Initializer, *this,
++      TryUserDefinedConversion(S, Entity, DestType, Kind, Initializer, *this,
+                                TopLevelOfInitList);
+     }
+     return;
+@@ -7063,7 +7080,7 @@ void InitializationSequence::InitializeFrom(Sema &S,
+       }
+     }
+ 
+-    TryUserDefinedConversion(S, DestType, Kind, Initializer, *this,
++    TryUserDefinedConversion(S, Entity, DestType, Kind, Initializer, *this,
+                              TopLevelOfInitList);
+     MaybeProduceObjCObject(S, *this, Entity);
+     if (!Failed() && NeedAtomicConversion)
+diff --git a/clang/lib/Sema/SemaOverload.cpp b/clang/lib/Sema/SemaOverload.cpp
+index c9023916ede2f81da5da7f927f65527e40e91b72..e2b1ab1ecb9fd0ddd49a34a7c2857db85987bbc3 100644
+--- a/clang/lib/Sema/SemaOverload.cpp
++++ b/clang/lib/Sema/SemaOverload.cpp
+@@ -4779,6 +4779,22 @@ CompareStandardConversionSequences(Sema &S, SourceLocation Loc,
+   else if (Rank2 < Rank1)
+     return ImplicitConversionSequence::Worse;
+ 
++  if ((SCS1.Second == ICK_Integral_Conversion ||
++       SCS2.Second == ICK_Integral_Conversion) &&
++      S.getLangOpts().hasMicrosoftComponentFeature("ms_permissive_conversions") &&
++      SCS1.getFromType()->isSpecificBuiltinType(BuiltinType::Long) &&
++      SCS2.getFromType()->isSpecificBuiltinType(BuiltinType::Long) &&
++      S.Context.getIntWidth(S.Context.LongTy) ==
++          S.Context.getIntWidth(S.Context.IntTy)) {
++    bool ToInt1 = SCS1.Second == ICK_Integral_Conversion &&
++                  SCS1.getToType(2)->isSpecificBuiltinType(BuiltinType::Int);
++    bool ToInt2 = SCS2.Second == ICK_Integral_Conversion &&
++                  SCS2.getToType(2)->isSpecificBuiltinType(BuiltinType::Int);
++    if (ToInt1 != ToInt2)
++      return ToInt1 ? ImplicitConversionSequence::Better
++                    : ImplicitConversionSequence::Worse;
++  }
++
+   // (C++ 13.3.3.2p4): Two conversion sequences with the same rank
+   // are indistinguishable unless one of the following rules
+   // applies:
+@@ -4900,6 +4916,14 @@ CompareStandardConversionSequences(Sema &S, SourceLocation Loc,
+     QualType UnqualT1 = S.Context.getUnqualifiedArrayType(T1, T1Quals);
+     QualType UnqualT2 = S.Context.getUnqualifiedArrayType(T2, T2Quals);
+     if (UnqualT1 == UnqualT2) {
++      if (SCS1.IsLvalueReference && SCS2.IsLvalueReference &&
++          SCS1.BindsToRvalue && SCS2.BindsToRvalue &&
++          !SCS1.BindsImplicitObjectArgumentWithoutRefQualifier &&
++          !SCS2.BindsImplicitObjectArgumentWithoutRefQualifier &&
++          UnqualT1->isRecordType() && T1Quals.hasConst() != T2Quals.hasConst() &&
++          S.getLangOpts().hasMicrosoftComponentFeature("ms_relaxed_reference_binding"))
++        return T1Quals.hasConst() ? ImplicitConversionSequence::Better
++                                  : ImplicitConversionSequence::Worse;
+       // Objective-C++ ARC: If the references refer to objects with different
+       // lifetimes, prefer bindings that don't change lifetime.
+       if (SCS1.ObjCLifetimeConversionBinding !=
+@@ -5625,7 +5649,12 @@ TryReferenceInit(Sema &S, Expr *Init, QualType DeclType,
+   //     -- Otherwise, the reference shall be an lvalue reference to a
+   //        non-volatile const type (i.e., cv1 shall be const), or the reference
+   //        shall be an rvalue reference.
+-  if (!isRValRef && (!T1.isConstQualified() || T1.isVolatileQualified())) {
++  bool BindClassRvalue =
++      InitCategory.isRValue() && T2->isRecordType() &&
++      RefRelationship == Sema::Ref_Compatible &&
++      S.getLangOpts().hasMicrosoftComponentFeature("ms_relaxed_reference_binding");
++  if (!isRValRef && ((!T1.isConstQualified() && !BindClassRvalue) ||
++                     T1.isVolatileQualified())) {
+     if (InitCategory.isRValue() && RefRelationship != Sema::Ref_Incompatible)
+       ICS.setBad(BadConversionSequence::lvalue_ref_to_rvalue, Init, DeclType);
+     return ICS;
+@@ -6652,6 +6681,11 @@ static ExprResult BuildConvertedConstantExpression(Sema &S, Expr *From,
+     break;
+ 
+   case NK_Constant_Narrowing:
++    if (CCE == CCEKind::CaseValue &&
++        PreNarrowingType->isIntegralOrEnumerationType() &&
++        PreNarrowingValue.isInt() &&
++        S.getLangOpts().hasMicrosoftComponentFeature("ms_native_cl"))
++      break;
+     if (CCE == CCEKind::ArrayBound &&
+         PreNarrowingType->isIntegralOrEnumerationType() &&
+         PreNarrowingValue.isInt()) {
+diff --git a/clang/lib/Sema/TreeTransform.h b/clang/lib/Sema/TreeTransform.h
+index 8d248faa6386ce6feae3f6726316384d3b78f673..3bd0c44f5cffdc93a77342e4da60284fb70df19b 100644
+--- a/clang/lib/Sema/TreeTransform.h
++++ b/clang/lib/Sema/TreeTransform.h
+@@ -15819,25 +15819,35 @@ ExprResult TreeTransform<Derived>::TransformDependentScopeDeclRefExpr(
+   if (!NameInfo.getName())
+     return ExprError();
+ 
+-  if (!E->hasExplicitTemplateArgs()) {
+-    if (!getDerived().AlwaysRebuild() && QualifierLoc == E->getQualifierLoc() &&
+-        // Note: it is sufficient to compare the Name component of NameInfo:
+-        // if name has not changed, DNLoc has not changed either.
+-        NameInfo.getName() == E->getDeclName())
+-      return E;
+-
+-    return getDerived().RebuildDependentScopeDeclRefExpr(
+-        QualifierLoc, TemplateKWLoc, NameInfo, /*TemplateArgs=*/nullptr,
+-        IsAddressOfOperand, RecoveryTSI);
+-  }
++  // MSVC can defer lookup in a non-dependent qualifier until instantiation.
++  bool MSDeferredLookup =
++      !E->getQualifier().isDependent() &&
++      SemaRef.getLangOpts().hasMicrosoftComponentFeature("ms_permissive_lookup");
++  bool KeepLookupDeferred =
++      MSDeferredLookup && SemaRef.CurContext->isDependentContext();
++  bool HasTemplateArgs = E->hasExplicitTemplateArgs();
++  if (!HasTemplateArgs && !getDerived().AlwaysRebuild() &&
++      QualifierLoc == E->getQualifierLoc() &&
++      (!MSDeferredLookup || KeepLookupDeferred) &&
++      // Note: it is sufficient to compare the Name component of NameInfo:
++      // if name has not changed, DNLoc has not changed either.
++      NameInfo.getName() == E->getDeclName())
++    return E;
+ 
+   TemplateArgumentListInfo TransArgs(E->getLAngleLoc(), E->getRAngleLoc());
+-  if (getDerived().TransformTemplateArguments(
+-          E->getTemplateArgs(), E->getNumTemplateArgs(), TransArgs))
++  if (HasTemplateArgs && getDerived().TransformTemplateArguments(
++                             E->getTemplateArgs(), E->getNumTemplateArgs(),
++                             TransArgs))
+     return ExprError();
++  const TemplateArgumentListInfo *TemplateArgs =
++      HasTemplateArgs ? &TransArgs : nullptr;
++
++  if (KeepLookupDeferred)
++    return DependentScopeDeclRefExpr::Create(
++        SemaRef.Context, QualifierLoc, TemplateKWLoc, NameInfo, TemplateArgs);
+ 
+   return getDerived().RebuildDependentScopeDeclRefExpr(
+-      QualifierLoc, TemplateKWLoc, NameInfo, &TransArgs, IsAddressOfOperand,
++      QualifierLoc, TemplateKWLoc, NameInfo, TemplateArgs, IsAddressOfOperand,
+       RecoveryTSI);
+ }
+ 
+diff --git a/clang/test/Preprocessor/msvc-generated-import.cpp b/clang/test/Preprocessor/msvc-generated-import.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd05cad0d7783bd2ddb6a1a4a82ed0ba8749a0e5
+--- /dev/null
++++ b/clang/test/Preprocessor/msvc-generated-import.cpp
+@@ -0,0 +1,35 @@
++// RUN: split-file %s %t
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-compatibility -fmodule-feature ms_native_cl -fmodule-feature ms_tlh_dir=%t/obj -fsyntax-only -verify -dependency-file %t/deps -MT unit %t/import.cpp
++// RUN: FileCheck %s --check-prefix=DEPS < %t/deps
++// RUN: cd %t/obj && %clang_cc1 -triple x86_64-pc-windows-msvc -fms-compatibility -fmodule-feature ms_native_cl -fsyntax-only -verify ../import.cpp
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-compatibility -fmodule-feature ms_native_cl -fsyntax-only -verify %t/registry.cpp
++// RUN: not %clang_cc1 -triple x86_64-pc-windows-msvc -fms-compatibility -fmodule-feature ms_native_cl -fmodule-feature ms_tlh_dir=%t/obj -fsyntax-only %t/missing.cpp 2>&1 | FileCheck %s --check-prefix=MISSING
++// RUN: not %clang_cc1 -triple x86_64-pc-windows-msvc -fms-compatibility -fsyntax-only %t/missing.cpp 2>&1 | FileCheck %s --check-prefix=LEGACY
++
++// DEPS-DAG: my.types.tlh
++// DEPS-DAG: my.types.tli
++// MISSING: missing.tlh' file not found
++// LEGACY: #import of type library is an unsupported Microsoft feature
++
++//--- import.cpp
++// expected-no-diagnostics
++#import "subdir\my.types.tlb" rename("EOF", "adoEOF") \
++    no_namespace, no_implementation
++#import <file:subdir/my.types.tlb> no_implementation
++#define WRAPPERS implementation_only
++#import "my.types.tlb" WRAPPERS
++static_assert(Record::value() == 42, "generated wrapper implementation");
++
++//--- obj/my.types.tlh
++struct Record { static constexpr int value(); };
++
++//--- obj/my.types.tli
++constexpr int Record::value() { return 42; }
++
++//--- registry.cpp
++#import "progid:App.Object" // expected-error {{cannot resolve registry-based MSVC #import 'progid:App.Object' to a generated header}}
++#import <libid:1234> version("1.0") // expected-error {{cannot resolve registry-based MSVC #import 'libid:1234' to a generated header}}
++int following_directives;
++
++//--- missing.cpp
++#import "missing.tlb" no_namespace
+diff --git a/clang/test/SemaCXX/msvc-native-conversions.cpp b/clang/test/SemaCXX/msvc-native-conversions.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3562ec9bef56b74816e1b62e19492b9c6add152
+--- /dev/null
++++ b/clang/test/SemaCXX/msvc-native-conversions.cpp
+@@ -0,0 +1,45 @@
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -fmodule-feature ms_native_cl -fmodule-feature ms_relaxed_reference_binding -DRELAXED_BINDING -verify=common %s
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -fmodule-feature ms_native_cl -verify=common,refstrict %s
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -verify=common,refstrict,standard %s
++
++struct Base {};
++struct Derived : Base {};
++struct Unrelated {};
++
++Base &direct = Base{}; // refstrict-error {{non-const lvalue reference}}
++Base &base = Derived{}; // refstrict-error {{non-const lvalue reference}}
++Base &from_xvalue = static_cast<Base &&>(direct); // refstrict-error {{non-const lvalue reference}}
++volatile Base &v = Base{}; // common-error {{volatile lvalue reference}}
++int &scalar = 42; // common-error {{non-const lvalue reference}}
++Base &unrelated = Unrelated{}; // common-error {{non-const lvalue reference}}
++const Base get_const();
++Base &drop_const = get_const(); // common-error {{reference}}
++
++char takes_ref(Base &);
++short takes_ref(...);
++#ifdef RELAXED_BINDING
++static_assert(sizeof(takes_ref(Derived{})) == sizeof(char));
++#else
++static_assert(sizeof(takes_ref(Derived{})) == sizeof(short));
++#endif
++
++char pick_const(Base &);
++short pick_const(const Base &);
++static_assert(sizeof(pick_const(Base{})) == sizeof(short));
++char pick_rvalue(Base &);
++short pick_rvalue(Base &&);
++static_assert(sizeof(pick_rvalue(Base{})) == sizeof(short));
++
++bool after(int *p) { return p > 0; } // standard-error {{ordered comparison between pointer and zero}}
++bool before(int *p) { return 0 <= p; } // standard-error {{ordered comparison between pointer and zero}}
++bool nonzero(int *p) { return p > 1; } // common-error {{comparison between pointer and integer}}
++
++constexpr int wrapped_case(int n) {
++  switch (n) {
++  case 0xffffffffu: // standard-error {{cannot be narrowed}}
++    return 1;
++  default:
++    return 0;
++  }
++}
++static_assert(wrapped_case(-1) == 1);
+diff --git a/clang/test/SemaCXX/msvc-permissive-conversions.cpp b/clang/test/SemaCXX/msvc-permissive-conversions.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2cfb79371e7b74ccd7eef4acf5e6aa084f4d6ba
+--- /dev/null
++++ b/clang/test/SemaCXX/msvc-permissive-conversions.cpp
+@@ -0,0 +1,49 @@
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -fmodule-feature ms_permissive_conversions -DPERMISSIVE -verify=common -verify-ignore-unexpected=note %s
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -verify=common,strict -verify-ignore-unexpected=note %s
++
++struct Source {
++  constexpr operator int() const { return 42; }
++};
++struct Target {
++  int value;
++  constexpr Target(int value) : value(value) {}
++};
++constexpr Target copied = Source{}; // strict-error {{no viable conversion}}
++constexpr Target result(Source src) { return src; } // strict-error {{no viable conversion}}
++#ifdef PERMISSIVE
++static_assert(copied.value == 42);
++static_assert(result({}).value == 42);
++#endif
++
++struct Inner { Inner(int); };
++struct Outer { Outer(Inner); };
++Outer two_constructors = 7; // strict-error {{no viable conversion}}
++
++struct Explicit { explicit Explicit(int); };
++Explicit via_explicit = Source{}; // common-error {{no viable conversion}}
++void takes_target(Target);
++void pass(Source src) {
++  takes_target(src); // common-error {{no matching function}}
++}
++
++struct HasDirectChoice {
++  constexpr HasDirectChoice(Source) : value(1) {}
++  constexpr HasDirectChoice(int) : value(2) {}
++  int value;
++};
++constexpr HasDirectChoice direct = Source{};
++static_assert(direct.value == 1);
++
++char choose(int);
++short choose(unsigned);
++long choose(long long);
++static_assert(sizeof(choose(0L)) == sizeof(char)); // strict-error {{ambiguous}}
++static_assert(sizeof(choose(0UL)) > 0); // common-error {{ambiguous}}
++
++char by_ref(const int &);
++short by_ref(const long long &);
++static_assert(sizeof(by_ref(0L)) == sizeof(char)); // strict-error {{ambiguous}}
++
++char reverse(long);
++short reverse(long long);
++static_assert(sizeof(reverse(0)) > 0); // common-error {{ambiguous}}
+diff --git a/clang/test/SemaTemplate/msvc-qualified-call-overloads.cpp b/clang/test/SemaTemplate/msvc-qualified-call-overloads.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e07857b5360ee972f000158e0f5caa5cb2d3c172
+--- /dev/null
++++ b/clang/test/SemaTemplate/msvc-qualified-call-overloads.cpp
+@@ -0,0 +1,84 @@
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++14 -fms-compatibility -fmodule-feature ms_permissive_lookup -DEXPECTED=2 -DEXPECTED_TYPE=short -fsyntax-only %s
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++14 -fms-compatibility -DEXPECTED=1 -DEXPECTED_TYPE=int -fsyntax-only %s
++
++namespace api {
++constexpr int select(int) { return 1; }
++template <class T> int nested_select(int);
++
++struct Value {
++  int value;
++  constexpr Value(int v) : value(v) {}
++};
++} // namespace api
++
++template <class T> constexpr int choose(T v) {
++  return api::select(v);
++}
++
++template <class T> constexpr int choose_parenthesized(T v) {
++  return (api::select)(v);
++}
++
++template <class T> constexpr int choose_nested_parens(T v) {
++  return ((api::select))(v);
++}
++
++template <class T> constexpr int choose_address(T v) {
++  return (&api::select)(v);
++}
++
++template <class T> auto choose_parenthesized_template(T v) {
++  return (api::nested_select<T>)(v);
++}
++
++template <class T> constexpr int choose_stored(T v) {
++  auto *Address = &api::select;
++  auto &Reference = api::select;
++  return Address(v) + Reference(v);
++}
++
++template <class T> constexpr int convert(T v) {
++  return api::Value(v).value;
++}
++
++constexpr int global_select(int) { return 1; }
++constexpr int global_select(int *) { return 0; }
++
++template <class T> constexpr int choose_global(T v) {
++  return ::global_select(v);
++}
++
++template <class T> constexpr int choose_unqualified(T v) {
++  return global_select(v);
++}
++
++template <class T> auto make_selector() {
++  return [](auto v) { return api::nested_select<T>(v); };
++}
++
++auto nested_choose = make_selector<int>();
++
++template <class T> auto declared(T v) -> decltype((api::nested_select<T>)(v));
++
++namespace api {
++constexpr int select(long) { return 2; }
++template <class T> short nested_select(short);
++} // namespace api
++constexpr int global_select(long) { return 2; }
++
++template <class A, class B> constexpr bool same_type = false;
++template <class T> constexpr bool same_type<T, T> = true;
++
++static_assert(choose(1L) == EXPECTED, "");
++static_assert(choose_global(1L) == EXPECTED, "");
++static_assert(choose_parenthesized(1L) == EXPECTED, "");
++static_assert(choose_nested_parens(1L) == EXPECTED, "");
++static_assert(choose_address(1L) == EXPECTED, "");
++static_assert(same_type<decltype(choose_parenthesized_template(short{})),
++                        EXPECTED_TYPE>, "");
++static_assert(same_type<decltype(nested_choose(short{})), EXPECTED_TYPE>, "");
++
++static_assert(same_type<decltype(declared(short{})), int>, "");
++static_assert(choose_stored(1L) == 2, "");
++static_assert(choose_unqualified(1L) == 1, "");
++static_assert(convert(1) == 1, "");
+diff --git a/clang/test/SemaTemplate/msvc-qualified-call.cpp b/clang/test/SemaTemplate/msvc-qualified-call.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d63e5326c42b8d5061d83bbf29dd799e86498952
+--- /dev/null
++++ b/clang/test/SemaTemplate/msvc-qualified-call.cpp
+@@ -0,0 +1,27 @@
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++14 -fms-compatibility -fmodule-feature ms_permissive_lookup -verify=both,ms %s
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++14 -fms-compatibility -verify=both,strict %s
++
++namespace api {}
++
++template <class T> void unused(T v) {
++  (void)api::never(v); // strict-error {{no member named 'never' in namespace 'api'}}
++}
++
++template <class T> int before_declaration() {
++  return api::later(); // strict-error {{no member named 'later' in namespace 'api'}}
++}
++namespace api { int later(); }
++template int before_declaration<int>();
++
++template <class T> void instantiated(T v) {
++  (void)api::missing(v); // both-error {{no member named 'missing' in namespace 'api'}}
++}
++template void instantiated<int>(int); // ms-note {{in instantiation of function template specialization}}
++
++template <class T> void missing_value() {
++  int v = api::novalue; // both-error {{no member named 'novalue' in namespace 'api'}}
++}
++
++void ordinary() {
++  api::absent(); // both-error {{no member named 'absent' in namespace 'api'}}
++}

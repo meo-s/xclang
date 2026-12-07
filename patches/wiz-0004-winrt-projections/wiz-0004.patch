@@ -1,0 +1,2119 @@
+diff --git a/clang/include/clang/AST/DeclCXX.h b/clang/include/clang/AST/DeclCXX.h
+index 5f4751fc..5d183b6a 100644
+--- a/clang/include/clang/AST/DeclCXX.h
++++ b/clang/include/clang/AST/DeclCXX.h
+@@ -1223,6 +1223,8 @@ public:
+   /// which means that the class contains or inherits a virtual function.
+   bool isPolymorphic() const { return data().Polymorphic; }
+ 
++  bool isMicrosoftReferenceType() const;
++
+   /// Determine whether this class has a pure virtual function.
+   ///
+   /// The class is abstract per (C++ [class.abstract]p2) if it declares
+diff --git a/clang/include/clang/AST/ExprCXX.h b/clang/include/clang/AST/ExprCXX.h
+index ae69d152..7c27a716 100644
+--- a/clang/include/clang/AST/ExprCXX.h
++++ b/clang/include/clang/AST/ExprCXX.h
+@@ -967,7 +967,7 @@ public:
+   }
+ 
+   SourceLocation getBeginLoc() const {
+-    if (!isImplicitAccess())
++    if (BaseExpr && !isImplicitAccess())
+       return BaseExpr->getBeginLoc();
+     else if (QualifierLoc)
+       return QualifierLoc.getBeginLoc();
+diff --git a/clang/include/clang/AST/OperationKinds.def b/clang/include/clang/AST/OperationKinds.def
+index 8a13ad98..43b9e926 100644
+--- a/clang/include/clang/AST/OperationKinds.def
++++ b/clang/include/clang/AST/OperationKinds.def
+@@ -376,6 +376,10 @@ CAST_OPERATION(HLSLElementwiseCast)
+ // Splat cast for Aggregates (HLSL only).
+ CAST_OPERATION(HLSLAggregateSplatCast)
+ 
++/// A checked Windows Runtime reference or boxed-value conversion.
++CAST_OPERATION(WinRTChecked)
++CAST_OPERATION(WinRTStringLiteral)
++
+ //===- Binary Operations  -------------------------------------------------===//
+ // Operators listed in order of precedence.
+ // Note that additions to this should also update the StmtVisitor class,
+diff --git a/clang/include/clang/Basic/TypeTraits.h b/clang/include/clang/Basic/TypeTraits.h
+index eb8b1923..a0c7b7d3 100644
+--- a/clang/include/clang/Basic/TypeTraits.h
++++ b/clang/include/clang/Basic/TypeTraits.h
+@@ -36,6 +36,11 @@ enum TypeTrait {
+   TT_Last = BTT_Last // TT_Last == last TT_XX in the enum.
+ #define TYPE_TRAIT_N(Spelling, Name, Key) +1
+ #include "clang/Basic/TokenKinds.def"
++  ,
++  CX_WinClass,
++  CX_WinInterface,
++  CX_ValueClass,
++  CX_Last = CX_ValueClass
+ };
+ 
+ /// Names for the array type traits.
+diff --git a/clang/include/clang/Parse/Parser.h b/clang/include/clang/Parse/Parser.h
+index 30a78ba..854c75e 100644
+--- a/clang/include/clang/Parse/Parser.h
++++ b/clang/include/clang/Parse/Parser.h
+@@ -3419,7 +3419,8 @@ private:
+   void ParseClassSpecifier(tok::TokenKind TagTokKind, SourceLocation TagLoc,
+                            DeclSpec &DS, ParsedTemplateInfo &TemplateInfo,
+                            AccessSpecifier AS, bool EnteringContext,
+-                           DeclSpecContext DSC, ParsedAttributes &Attributes);
++                           DeclSpecContext DSC, ParsedAttributes &Attributes,
++                           StringRef Component = {});
+   void SkipCXXMemberSpecification(SourceLocation StartLoc,
+                                   SourceLocation AttrFixitLoc, unsigned TagType,
+                                   Decl *TagDecl);
+@@ -5196,6 +5197,7 @@ private:
+   /// \endverbatim
+   ///
+   ExprResult ParseTypeTrait();
++  ExprResult ParseTypeTrait(TypeTrait Trait);
+ 
+   //===--------------------------------------------------------------------===//
+   // Embarcadero: Arary and Expression Traits
+@@ -9084,6 +9086,7 @@ private:
+ 
+   ///@}
+ private:
++  bool parseWinRTProperty();
+   void prependWinRTTokens(CachedTokens &Tokens);
+ };
+ 
+diff --git a/clang/include/clang/Sema/Lookup.h b/clang/include/clang/Sema/Lookup.h
+index 5478b96..a2709c0 100644
+--- a/clang/include/clang/Sema/Lookup.h
++++ b/clang/include/clang/Sema/Lookup.h
+@@ -403,10 +403,18 @@ public:
+   /// ```
+   static bool isAvailableForLookup(Sema &SemaRef, NamedDecl *ND);
+ 
++  /// Determine whether this declaration matches the lookup kind
++  /// regardless of visibility.
++  bool matchesLookupKind(const NamedDecl *D) const {
++    return D->isInIdentifierNamespace(IDNS) &&
++           (LookupKind != Sema::LookupWinRTAccessorQualifier ||
++            isWinRTAccessorQualifier(D));
++  }
++
+   /// Retrieve the accepted (re)declaration of the given declaration,
+   /// if there is one.
+   NamedDecl *getAcceptableDecl(NamedDecl *D) const {
+-    if (!D->isInIdentifierNamespace(IDNS))
++    if (!matchesLookupKind(D))
+       return nullptr;
+ 
+     if (isAvailableForLookup(getSema(), D) || isHiddenDeclarationVisible(D))
+@@ -416,6 +424,8 @@ public:
+   }
+ 
+ private:
++  bool isWinRTAccessorQualifier(const NamedDecl *D) const;
++
+   static bool isAcceptableSlow(Sema &SemaRef, NamedDecl *D,
+                                Sema::AcceptableKind Kind);
+   static bool isReachableSlow(Sema &SemaRef, NamedDecl *D);
+diff --git a/clang/include/clang/Sema/Overload.h b/clang/include/clang/Sema/Overload.h
+index 1e412ff6..6b486087 100644
+--- a/clang/include/clang/Sema/Overload.h
++++ b/clang/include/clang/Sema/Overload.h
+@@ -210,6 +210,8 @@ class Sema;
+     /// HLSL matrix splat from scalar or boolean type.
+     ICK_HLSL_Matrix_Splat,
+ 
++    ICK_WinRT_String_Literal,
++
+     /// The number of conversion kinds
+     ICK_Num_Conversion_Kinds,
+   };
+diff --git a/clang/include/clang/Sema/Sema.h b/clang/include/clang/Sema/Sema.h
+index 0551bf7..2609956 100644
+--- a/clang/include/clang/Sema/Sema.h
++++ b/clang/include/clang/Sema/Sema.h
+@@ -9475,7 +9475,9 @@ public:
+     /// Look up the name of an OpenMP user-defined mapper.
+     LookupOMPMapperName,
+     /// Look up any declaration with any name.
+-    LookupAnyName
++    LookupAnyName,
++    /// Look up a C++/CX property, event, or ordinary nested-name qualifier.
++    LookupWinRTAccessorQualifier
+   };
+ 
+   /// The possible outcomes of name lookup for a literal operator.
+diff --git a/clang/lib/AST/ByteCode/Compiler.cpp b/clang/lib/AST/ByteCode/Compiler.cpp
+index 8fd60234..5b9df055 100644
+--- a/clang/lib/AST/ByteCode/Compiler.cpp
++++ b/clang/lib/AST/ByteCode/Compiler.cpp
+@@ -446,6 +446,8 @@ private:
+ 
+ template <class Emitter>
+ bool Compiler<Emitter>::VisitCastExpr(const CastExpr *E) {
++  if (E->getCastKind() == CK_WinRTStringLiteral)
++    return false;
+   const Expr *SubExpr = E->getSubExpr();
+ 
+   if (DiscardResult)
+@@ -3781,6 +3783,8 @@ bool Compiler<Emitter>::VisitCXXReinterpretCastExpr(
+ 
+ template <class Emitter>
+ bool Compiler<Emitter>::VisitCXXDynamicCastExpr(const CXXDynamicCastExpr *E) {
++  if (E->getCastKind() == CK_WinRTChecked)
++    return false;
+   if (!Ctx.getLangOpts().CPlusPlus20) {
+     if (!this->emitInvalidCast(CastKind::Dynamic, /*Fatal=*/false, E))
+       return false;
+diff --git a/clang/lib/AST/ComputeDependence.cpp b/clang/lib/AST/ComputeDependence.cpp
+index 95cfd19c..33348afe 100644
+--- a/clang/lib/AST/ComputeDependence.cpp
++++ b/clang/lib/AST/ComputeDependence.cpp
+@@ -300,7 +300,9 @@ ExprDependence clang::computeDependence(CXXTypeidExpr *E) {
+ }
+ 
+ ExprDependence clang::computeDependence(MSPropertyRefExpr *E) {
+-  return E->getBaseExpr()->getDependence() & ~ExprDependence::Type;
++  return E->getBaseExpr()
++             ? E->getBaseExpr()->getDependence() & ~ExprDependence::Type
++             : ExprDependence::None;
+ }
+ 
+ ExprDependence clang::computeDependence(MSPropertySubscriptExpr *E) {
+diff --git a/clang/lib/AST/DeclCXX.cpp b/clang/lib/AST/DeclCXX.cpp
+index 0573cdf9..0e771cf1 100644
+--- a/clang/lib/AST/DeclCXX.cpp
++++ b/clang/lib/AST/DeclCXX.cpp
+@@ -2835,6 +2835,15 @@ static QualType getThisObjectType(ASTContext &C, const FunctionProtoType *FPT,
+   return C.getQualifiedType(ClassTy, FPT->getMethodQuals());
+ }
+ 
++bool CXXRecordDecl::isMicrosoftReferenceType() const {
++  for (const auto *Redecl : redecls())
++    for (const auto *Attr : Redecl->specific_attrs<AnnotateAttr>())
++      if (Attr->getAnnotation() == "ms_ref" ||
++          Attr->getAnnotation() == "ms_interface")
++        return true;
++  return false;
++}
++
+ QualType CXXMethodDecl::getThisType(const FunctionProtoType *FPT,
+                                     const CXXRecordDecl *Decl) {
+   ASTContext &C = Decl->getASTContext();
+@@ -2846,8 +2855,13 @@ QualType CXXMethodDecl::getThisType(const FunctionProtoType *FPT,
+   if (Restrict)
+     ObjectTy.removeLocalRestrict();
+ 
+-  ObjectTy = C.getLangOpts().HLSL ? C.getLValueReferenceType(ObjectTy)
+-                                  : C.getPointerType(ObjectTy);
++  ObjectTy =
++      C.getLangOpts().HLSL
++          ? C.getLValueReferenceType(ObjectTy)
++          : C.getPointerType(
++                ObjectTy,
++                C.getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++                    Decl->isMicrosoftReferenceType());
+ 
+   if (Restrict)
+     ObjectTy.addRestrict();
+diff --git a/clang/lib/AST/Expr.cpp b/clang/lib/AST/Expr.cpp
+index 0bb9c6aa..9cda86fa 100644
+--- a/clang/lib/AST/Expr.cpp
++++ b/clang/lib/AST/Expr.cpp
+@@ -1887,6 +1887,8 @@ bool CastExpr::CastConsistency() const {
+     goto CheckNoBasePath;
+   }
+   // These should not have an inheritance path.
++  case CK_WinRTStringLiteral:
++  case CK_WinRTChecked:
+   case CK_Dynamic:
+   case CK_ToUnion:
+   case CK_ArrayToPointerDecay:
+diff --git a/clang/lib/AST/ExprCXX.cpp b/clang/lib/AST/ExprCXX.cpp
+index a1ea9199..ed61506e 100644
+--- a/clang/lib/AST/ExprCXX.cpp
++++ b/clang/lib/AST/ExprCXX.cpp
+@@ -775,7 +775,8 @@ CXXRecordDecl *CXXMemberCallExpr::getRecordDecl() const {
+ const char *CXXNamedCastExpr::getCastName() const {
+   switch (getStmtClass()) {
+   case CXXStaticCastExprClass:      return "static_cast";
+-  case CXXDynamicCastExprClass:     return "dynamic_cast";
++  case CXXDynamicCastExprClass:
++    return getCastKind() == CK_WinRTChecked ? "safe_cast" : "dynamic_cast";
+   case CXXReinterpretCastExprClass: return "reinterpret_cast";
+   case CXXConstCastExprClass:       return "const_cast";
+   case CXXAddrspaceCastExprClass:   return "addrspace_cast";
+diff --git a/clang/lib/AST/ExprConstant.cpp b/clang/lib/AST/ExprConstant.cpp
+index b49d2314..6b001cf2 100644
+--- a/clang/lib/AST/ExprConstant.cpp
++++ b/clang/lib/AST/ExprConstant.cpp
+@@ -8600,6 +8600,8 @@ public:
+     return static_cast<Derived*>(this)->VisitCastExpr(E);
+   }
+   bool VisitCXXDynamicCastExpr(const CXXDynamicCastExpr *E) {
++    if (E->getCastKind() == CK_WinRTChecked)
++      return Error(E);
+     if (!Info.Ctx.getLangOpts().CPlusPlus20)
+       CCEDiag(E, diag::note_constexpr_invalid_cast)
+           << diag::ConstexprInvalidCastKind::Dynamic;
+@@ -19729,6 +19731,8 @@ bool IntExprEvaluator::VisitCastExpr(const CastExpr *E) {
+   case CK_BaseToDerived:
+   case CK_DerivedToBase:
+   case CK_UncheckedDerivedToBase:
++  case CK_WinRTStringLiteral:
++  case CK_WinRTChecked:
+   case CK_Dynamic:
+   case CK_ToUnion:
+   case CK_ArrayToPointerDecay:
+@@ -20648,6 +20652,8 @@ bool ComplexExprEvaluator::VisitCastExpr(const CastExpr *E) {
+   case CK_BaseToDerived:
+   case CK_DerivedToBase:
+   case CK_UncheckedDerivedToBase:
++  case CK_WinRTStringLiteral:
++  case CK_WinRTChecked:
+   case CK_Dynamic:
+   case CK_ToUnion:
+   case CK_ArrayToPointerDecay:
+diff --git a/clang/lib/AST/StmtPrinter.cpp b/clang/lib/AST/StmtPrinter.cpp
+index 9a97d52f..09daf3bd 100644
+--- a/clang/lib/AST/StmtPrinter.cpp
++++ b/clang/lib/AST/StmtPrinter.cpp
+@@ -2243,11 +2243,10 @@ void StmtPrinter::VisitCXXUuidofExpr(CXXUuidofExpr *Node) {
+ }
+ 
+ void StmtPrinter::VisitMSPropertyRefExpr(MSPropertyRefExpr *Node) {
+-  PrintExpr(Node->getBaseExpr());
+-  if (Node->isArrow())
+-    OS << "->";
+-  else
+-    OS << ".";
++  if (Node->getBaseExpr()) {
++    PrintExpr(Node->getBaseExpr());
++    OS << (Node->isArrow() ? "->" : ".");
++  }
+   Node->getQualifierLoc().getNestedNameSpecifier().print(OS, Policy);
+   OS << Node->getPropertyDecl()->getDeclName();
+ }
+diff --git a/clang/lib/Basic/TypeTraits.cpp b/clang/lib/Basic/TypeTraits.cpp
+index bd88186b..ed0f9c9d 100644
+--- a/clang/lib/Basic/TypeTraits.cpp
++++ b/clang/lib/Basic/TypeTraits.cpp
+@@ -22,6 +22,9 @@ static constexpr const char *TypeTraitNames[] = {
+ #include "clang/Basic/TokenKinds.def"
+ #define TYPE_TRAIT_N(Spelling, Name, Key) #Name,
+ #include "clang/Basic/TokenKinds.def"
++    "WinClass",
++    "WinInterface",
++    "ValueClass",
+ };
+ 
+ static constexpr const char *TypeTraitSpellings[] = {
+@@ -31,6 +34,9 @@ static constexpr const char *TypeTraitSpellings[] = {
+ #include "clang/Basic/TokenKinds.def"
+ #define TYPE_TRAIT_N(Spelling, Name, Key) #Spelling,
+ #include "clang/Basic/TokenKinds.def"
++    "__is_win_class",
++    "__is_win_interface",
++    "__is_value_class",
+ };
+ 
+ static constexpr const char *ArrayTypeTraitNames[] = {
+@@ -62,10 +68,13 @@ static constexpr const unsigned TypeTraitArities[] = {
+ #include "clang/Basic/TokenKinds.def"
+ #define TYPE_TRAIT_N(Spelling, Name, Key) 0,
+ #include "clang/Basic/TokenKinds.def"
++    1,
++    1,
++    1,
+ };
+ 
+ const char *clang::getTraitName(TypeTrait T) {
+-  assert(T <= TT_Last && "invalid enum value!");
++  assert(T <= CX_Last && "invalid enum value!");
+   return TypeTraitNames[T];
+ }
+ 
+@@ -80,7 +89,7 @@ const char *clang::getTraitName(UnaryExprOrTypeTrait T) {
+ }
+ 
+ const char *clang::getTraitSpelling(TypeTrait T) {
+-  assert(T <= TT_Last && "invalid enum value!");
++  assert(T <= CX_Last && "invalid enum value!");
+   if (T == BTT_IsDeducible) {
+     // The __is_deducible is an internal-only type trait. To hide it from
+     // external users, we define it with an empty spelling name, preventing the
+@@ -104,6 +113,6 @@ const char *clang::getTraitSpelling(UnaryExprOrTypeTrait T) {
+ }
+ 
+ unsigned clang::getTypeTraitArity(TypeTrait T) {
+-  assert(T <= TT_Last && "invalid enum value!");
++  assert(T <= CX_Last && "invalid enum value!");
+   return TypeTraitArities[T];
+ }
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 00b13dc2..c2e69013 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -8828,32 +8828,39 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
+         A->claim();
+       }
+     }
+-    if (const Arg *A = Args.getLastArg(options::OPT__SLASH_ZW)) {
+-      if (StringRef(A->getValue()).empty()) {
+-        CmdArgs.append({"-fmodule-feature", "ms_cxx_cx",
+-                        "-D__cplusplus_winrt=201009L"});
+-        auto SearchDirs = Args.getAllArgValues(options::OPT__SLASH_AI);
+-        for (const Arg *Ref : Args.filtered(options::OPT__SLASH_FU)) {
+-          StringRef File = Ref->getValue();
+-          if (!File.ends_with_insensitive(".winmd"))
+-            continue;
+-          SmallString<256> Path(File);
+-          auto &FS = getToolChain().getVFS();
+-          if (llvm::sys::path::is_relative(Path) && !FS.exists(Path)) {
+-            for (const auto &Dir : SearchDirs) {
+-              SmallString<256> Candidate(Dir);
+-              llvm::sys::path::append(Candidate, File);
+-              if (FS.exists(Candidate)) {
+-                Path = Candidate;
+-                break;
+-              }
++    bool WinRT = false;
++    for (const Arg *A : Args.filtered(options::OPT__SLASH_ZW)) {
++      StringRef Value = A->getValue();
++      if (Value.empty() || Value == "-") {
++        WinRT = Value.empty();
++        A->claim();
++      } else if (Value.equals_insensitive(":nostdlib")) {
++        A->claim();
++      }
++    }
++    if (WinRT) {
++      CmdArgs.append(
++          {"-fmodule-feature", "ms_cxx_cx", "-D__cplusplus_winrt=201009L"});
++      auto SearchDirs = Args.getAllArgValues(options::OPT__SLASH_AI);
++      for (const Arg *Ref : Args.filtered(options::OPT__SLASH_FU)) {
++        StringRef File = Ref->getValue();
++        if (!File.ends_with_insensitive(".winmd"))
++          continue;
++        SmallString<256> Path(File);
++        auto &FS = getToolChain().getVFS();
++        if (llvm::sys::path::is_relative(Path) && !FS.exists(Path)) {
++          for (const auto &Dir : SearchDirs) {
++            SmallString<256> Candidate(Dir);
++            llvm::sys::path::append(Candidate, File);
++            if (FS.exists(Candidate)) {
++              Path = Candidate;
++              break;
+             }
+           }
+-          (void)FS.makeAbsolute(Path);
+-          CmdArgs.append({"-include", Args.MakeArgString(Path)});
+-          Ref->claim();
+         }
+-        A->claim();
++        (void)FS.makeAbsolute(Path);
++        CmdArgs.append({"-include", Args.MakeArgString(Path)});
++        Ref->claim();
+       }
+     }
+   }
+diff --git a/clang/lib/Parse/ParseDecl.cpp b/clang/lib/Parse/ParseDecl.cpp
+index e2fc947..e02ea4a 100644
+--- a/clang/lib/Parse/ParseDecl.cpp
++++ b/clang/lib/Parse/ParseDecl.cpp
+@@ -3439,6 +3439,14 @@ void Parser::ParseDeclarationSpecifiers(
+       }
+       const Token &Head = I ? GetLookAheadToken(I) : Tok;
+       const IdentifierInfo *II = Head.is(tok::identifier) ? Head.getIdentifierInfo() : nullptr;
++      if (!II && Head.is(tok::kw_struct) && Head.getLocation().isMacroID() &&
++          getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx")) {
++        auto &SM = PP.getSourceManager();
++        SourceLocation Loc = SM.getExpansionLoc(Head.getLocation());
++        if (Lexer::getSourceText(CharSourceRange::getTokenRange(Loc, Loc), SM,
++                                 getLangOpts()) == "interface")
++          II = PP.getIdentifierInfo("interface");
++      }
+       if (II && (II->isStr("ref") || II->isStr("value") || II->isStr("interface")) &&
+           GetLookAheadToken(I + 1).isOneOf(tok::kw_class, tok::kw_struct)) {
+         std::string Annotation = "ms_" + II->getName().str();
+@@ -3482,8 +3490,8 @@ void Parser::ParseDeclarationSpecifiers(
+           Tok = Name;
+         }
+         ParsedAttributes Attributes(AttrFactory);
+-        ParseClassSpecifier(Kind, ClassLoc, DS, TemplateInfo, AS, EnteringContext,
+-                            DSContext, Attributes);
++        ParseClassSpecifier(Kind, ClassLoc, DS, TemplateInfo, AS,
++                            EnteringContext, DSContext, Attributes, Annotation);
+         if (Fragment && DeclSpec::isDeclRep(DS.getTypeSpecType())) {
+           if (Decl *Record = DS.getRepAsDecl()) {
+             if (auto *Tag = dyn_cast<TagDecl>(Record);
+diff --git a/clang/lib/Parse/ParseDeclCXX.cpp b/clang/lib/Parse/ParseDeclCXX.cpp
+index dd4993b..b36dd1b 100644
+--- a/clang/lib/Parse/ParseDeclCXX.cpp
++++ b/clang/lib/Parse/ParseDeclCXX.cpp
+@@ -1542,12 +1542,10 @@ bool Parser::isValidAfterTypeSpecifier(bool CouldBeBitfield) {
+   return false;
+ }
+ 
+-void Parser::ParseClassSpecifier(tok::TokenKind TagTokKind,
+-                                 SourceLocation StartLoc, DeclSpec &DS,
+-                                 ParsedTemplateInfo &TemplateInfo,
+-                                 AccessSpecifier AS, bool EnteringContext,
+-                                 DeclSpecContext DSC,
+-                                 ParsedAttributes &Attributes) {
++void Parser::ParseClassSpecifier(
++    tok::TokenKind TagTokKind, SourceLocation StartLoc, DeclSpec &DS,
++    ParsedTemplateInfo &TemplateInfo, AccessSpecifier AS, bool EnteringContext,
++    DeclSpecContext DSC, ParsedAttributes &Attributes, StringRef Component) {
+   DeclSpec::TST TagType;
+   if (TagTokKind == tok::kw_struct)
+     TagType = DeclSpec::TST_struct;
+@@ -2157,6 +2155,14 @@ void Parser::ParseClassSpecifier(tok::TokenKind TagTokKind,
+     }
+   }
+ 
++  if (!Component.empty() && TagOrTempResult.isUsable()) {
++    Decl *Tag = TagOrTempResult.get();
++    if (auto *CT = dyn_cast<ClassTemplateDecl>(Tag))
++      Tag = CT->getTemplatedDecl();
++    Tag->addAttr(
++        AnnotateAttr::CreateImplicit(Actions.Context, Component, nullptr, 0));
++  }
++
+   // If this is an elaborated type specifier in function template,
+   // and we delayed diagnostics before,
+   // just merge them into the current pool.
+@@ -2295,6 +2301,9 @@ BaseResult Parser::ParseBaseSpecifier(Decl *ClassDecl) {
+ 
+   CheckMisplacedCXX11Attribute(Attributes, StartLoc);
+ 
++  if (getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx"))
++    MaybeParseMicrosoftAttributes(Attributes);
++
+   // Parse the 'virtual' keyword (again!), in case it came after the
+   // access specifier.
+   if (Tok.is(tok::kw_virtual)) {
+@@ -3385,6 +3394,13 @@ void Parser::SkipCXXMemberSpecification(SourceLocation RecordLoc,
+ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclarationWithPragmas(
+     AccessSpecifier &AS, ParsedAttributes &AccessAttrs, DeclSpec::TST TagType,
+     Decl *TagDecl) {
++  if (getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx")) {
++    if (parseWinRTProperty())
++      return nullptr;
++    if (Tok.is(tok::identifier) && Tok.getIdentifierInfo()->isStr("internal") &&
++        NextToken().is(tok::colon))
++      Tok.setKind(tok::kw_public);
++  }
+   ParenBraceBracketBalancer BalancerRAIIObj(*this);
+ 
+   switch (Tok.getKind()) {
+@@ -3496,6 +3512,129 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclarationWithPragmas(
+   }
+ }
+ 
++// Use the ordinary MS property and member-function parsers so that the
++// accessors participate in overload resolution and delayed class-body parsing.
++bool Parser::parseWinRTProperty() {
++  bool Virtual = Tok.is(tok::kw_virtual), Static = Tok.is(tok::kw_static);
++  const Token &P = (Virtual || Static) ? NextToken() : Tok;
++  if (!P.is(tok::identifier) || !P.getIdentifierInfo()->isStr("property"))
++    return false;
++  unsigned TypeOffset = (Virtual || Static) ? 2 : 1;
++  const Token &First = GetLookAheadToken(TypeOffset);
++  if (First.isOneOf(tok::l_paren, tok::star, tok::amp, tok::ampamp, tok::caret,
++                    tok::equal, tok::semi) ||
++      (First.is(tok::identifier) &&
++       GetLookAheadToken(TypeOffset + 1).isOneOf(tok::semi, tok::l_paren)))
++    return false;
++  Token Modifier = Tok;
++  if (Virtual || Static)
++    ConsumeToken();
++  SourceLocation Loc = ConsumeToken();
++  SourceLocation PropertyLoc = Loc;
++  CachedTokens Type;
++  if (!ConsumeAndStoreUntil(tok::l_brace, tok::semi, Type, false, false) ||
++      Type.empty() || !Type.back().is(tok::identifier)) {
++    Diag(Tok, diag::err_expected) << tok::identifier;
++    return true;
++  }
++  Token Name = Type.pop_back_val();
++  auto make = [&](tok::TokenKind K, StringRef Id = {}) {
++    Token T;
++    T.startToken();
++    T.setKind(K);
++    T.setLocation(Loc);
++    if (!Id.empty())
++      T.setIdentifierInfo(PP.getIdentifierInfo(Id));
++    return T;
++  };
++  auto access = [&](bool Get) {
++    return PP.getIdentifierInfo(
++        ((Get ? "get_" : "put_") + Name.getIdentifierInfo()->getName()).str());
++  };
++  CachedTokens Members;
++  bool HasGet = false, HasSet = false;
++  if (Tok.is(tok::semi)) {
++    Loc = ConsumeToken();
++    HasGet = HasSet = true;
++    for (bool Get : {true, false}) {
++      if (Virtual || Static)
++        Members.push_back(Modifier);
++      if (Get)
++        llvm::append_range(Members, Type);
++      else
++        Members.push_back(make(tok::kw_void));
++      Token A = Name;
++      A.setIdentifierInfo(access(Get));
++      Members.push_back(A);
++      Members.push_back(make(tok::l_paren));
++      if (!Get)
++        llvm::append_range(Members, Type);
++      Members.push_back(make(tok::r_paren));
++      Members.push_back(make(tok::semi));
++    }
++  } else {
++    ConsumeBrace();
++    while (!Tok.isOneOf(tok::r_brace, tok::eof)) {
++      size_t Start = Members.size();
++      if ((Virtual || Static) && Tok.isNot(Modifier.getKind()))
++        Members.push_back(Modifier);
++      if (!ConsumeAndStoreUntil(tok::l_brace, tok::semi, Members, false, false))
++        break;
++      // Match the outer declarator, before any nested default arguments.
++      bool Found = false;
++      for (size_t I = Start + 1; I < Members.size(); ++I) {
++        Token &A = Members[I - 1];
++        if (!Members[I].is(tok::l_paren) || !A.is(tok::identifier))
++          continue;
++        auto *Id = A.getIdentifierInfo();
++        if (!Id->isStr("get") && !Id->isStr("set"))
++          continue;
++        bool Get = Id->isStr("get");
++        A.setIdentifierInfo(access(Get));
++        (Get ? HasGet : HasSet) = true;
++        Found = true;
++        break;
++      }
++      if (!Found)
++        Diag(Tok,
++             Actions.getDiagnostics().getCustomDiagID(
++                 DiagnosticsEngine::Error, "expected a property accessor"));
++      Members.push_back(Tok);
++      if (Tok.is(tok::semi))
++        ConsumeToken();
++      else {
++        ConsumeBrace();
++        if (!ConsumeAndStoreUntil(tok::r_brace, Members, false, true))
++          break;
++      }
++    }
++    if (Tok.is(tok::r_brace))
++      ConsumeBrace();
++    else
++      Diag(Tok, diag::err_expected) << tok::r_brace;
++  }
++  Token End = make(tok::semi);
++  End.setLocation(Name.getLocation());
++  Loc = PropertyLoc;
++  CachedTokens Tokens;
++  Tokens.append({make(tok::kw___declspec), make(tok::l_paren),
++                 make(tok::identifier, "property"), make(tok::l_paren)});
++  for (bool Get : {true, false}) {
++    if (!(Get ? HasGet : HasSet))
++      continue;
++    if (!Get && HasGet)
++      Tokens.push_back(make(tok::comma));
++    Tokens.append({make(tok::identifier, Get ? "get" : "put"), make(tok::equal),
++                   make(tok::identifier, access(Get)->getName())});
++  }
++  Tokens.append({make(tok::r_paren), make(tok::r_paren)});
++  llvm::append_range(Tokens, Type);
++  Tokens.append({Name, End});
++  llvm::append_range(Tokens, Members);
++  prependWinRTTokens(Tokens);
++  return true;
++}
++
+ void Parser::prependWinRTTokens(CachedTokens &Tokens) {
+   if (Tokens.empty())
+     return;
+diff --git a/clang/lib/Parse/ParseExpr.cpp b/clang/lib/Parse/ParseExpr.cpp
+index c9f4e972..335c08d3 100644
+--- a/clang/lib/Parse/ParseExpr.cpp
++++ b/clang/lib/Parse/ParseExpr.cpp
+@@ -887,6 +887,23 @@ Parser::ParseCastExpression(CastParseKind ParseKind, bool isAddressOfOperand,
+                                NotPrimaryExpression);
+ 
+   case tok::identifier:
++    if (Tok.getIdentifierInfo()->getName().starts_with("__is_") &&
++        getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++        NextToken().is(tok::l_paren)) {
++      for (unsigned I = CX_WinClass; I <= CX_Last; ++I) {
++        auto Trait = static_cast<TypeTrait>(I);
++        if (Tok.getIdentifierInfo()->isStr(getTraitSpelling(Trait)))
++          return ParseTypeTrait(Trait);
++      }
++    }
++    if (Tok.getIdentifierInfo()->isStr("safe_cast") &&
++        getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++        NextToken().is(tok::less)) {
++      if (NotPrimaryExpression)
++        *NotPrimaryExpression = true;
++      Res = ParseCXXCasts();
++      break;
++    }
+     if ((Tok.getIdentifierInfo()->isStr("gcnew") &&
+          getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cli")) ||
+         (Tok.getIdentifierInfo()->isStr("ref") && NextToken().is(tok::kw_new) &&
+diff --git a/clang/lib/Parse/ParseExprCXX.cpp b/clang/lib/Parse/ParseExprCXX.cpp
+index 412ae38..35593fe 100644
+--- a/clang/lib/Parse/ParseExprCXX.cpp
++++ b/clang/lib/Parse/ParseExprCXX.cpp
+@@ -22,6 +22,7 @@
+ #include "clang/Parse/RAIIObjectsForParser.h"
+ #include "clang/Sema/DeclSpec.h"
+ #include "clang/Sema/EnterExpressionEvaluationContext.h"
++#include "clang/Sema/Lookup.h"
+ #include "clang/Sema/ParsedTemplate.h"
+ #include "clang/Sema/Scope.h"
+ #include "clang/Sema/SemaCodeCompletion.h"
+@@ -34,15 +35,22 @@ using namespace clang;
+ static int SelectDigraphErrorMessage(tok::TokenKind Kind) {
+   switch (Kind) {
+     // template name
+-    case tok::unknown:             return 0;
+-    // casts
+-    case tok::kw_addrspace_cast:   return 1;
+-    case tok::kw_const_cast:       return 2;
+-    case tok::kw_dynamic_cast:     return 3;
+-    case tok::kw_reinterpret_cast: return 4;
+-    case tok::kw_static_cast:      return 5;
+-    default:
+-      llvm_unreachable("Unknown type for digraph error message.");
++  case tok::identifier: // safe_cast
++  case tok::unknown:
++    return 0;
++  // casts
++  case tok::kw_addrspace_cast:
++    return 1;
++  case tok::kw_const_cast:
++    return 2;
++  case tok::kw_dynamic_cast:
++    return 3;
++  case tok::kw_reinterpret_cast:
++    return 4;
++  case tok::kw_static_cast:
++    return 5;
++  default:
++    llvm_unreachable("Unknown type for digraph error message.");
+   }
+ }
+ 
+@@ -230,6 +238,53 @@ bool Parser::ParseOptionalCXXScopeSpecifier(
+   // Preferred type might change when parsing qualifiers, we need the original.
+   auto SavedType = PreferredType;
+   while (true) {
++    if (Tok.is(tok::identifier) &&
++        NextToken().is(tok::coloncolon) &&
++        getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++        GetLookAheadToken(2).is(tok::identifier)) {
++      auto *Id = GetLookAheadToken(2).getIdentifierInfo();
++      if (Id->isStr("get") || Id->isStr("set")) {
++        bool ImplicitReceiver = !SS.isSet() && !ObjectType;
++        auto Lookup = ImplicitReceiver ? Sema::LookupWinRTAccessorQualifier
++                                       : Sema::LookupOrdinaryName;
++        LookupResult Found(Actions, Tok.getIdentifierInfo(), Tok.getLocation(),
++                           Lookup);
++        Found.suppressDiagnostics();
++        if (SS.isSet()) {
++          if (auto *DC = Actions.computeDeclContext(SS, true))
++            Actions.LookupQualifiedName(Found, DC);
++        } else if (ObjectType) {
++          if (auto *Record =
++                  Sema::GetTypeFromParser(ObjectType)->getAsCXXRecordDecl())
++            Actions.LookupQualifiedName(Found, Record);
++        } else {
++          Actions.LookupName(Found, getCurScope());
++        }
++
++        if (Found.isSingleResult()) {
++          if (auto *PD = dyn_cast<MSPropertyDecl>(
++                  Found.getFoundDecl()->getUnderlyingDecl())) {
++            if (auto *Method =
++                    Id->isStr("get") ? PD->getGetterId() : PD->getSetterId()) {
++              SourceLocation QualifierLoc = ConsumeToken();
++              SourceLocation CCLoc = ConsumeToken();
++              if (ImplicitReceiver) {
++                auto *Owner = cast<CXXRecordDecl>(PD->getDeclContext());
++                QualType Type = Actions.Context.getTypeDeclType(
++                    ElaboratedTypeKeyword::None, std::nullopt, Owner);
++                // The generated method name can be shadowed by a local.
++                SS.MakeTrivial(Actions.Context,
++                               NestedNameSpecifier(Type.getTypePtr()),
++                               SourceRange(QualifierLoc, CCLoc));
++              }
++              Tok.setIdentifierInfo(Method);
++              break;
++            }
++          }
++        }
++      }
++    }
++
+     if (HasScopeSpecifier) {
+       if (Tok.is(tok::code_completion)) {
+         cutOffParsing();
+@@ -1492,6 +1547,9 @@ ExprResult Parser::ParseCXXCasts() {
+ 
+   switch (Kind) {
+   default: llvm_unreachable("Unknown C++ cast!");
++  case tok::identifier:
++    CastName = "safe_cast";
++    break;
+   case tok::kw_addrspace_cast:   CastName = "addrspace_cast";   break;
+   case tok::kw_const_cast:       CastName = "const_cast";       break;
+   case tok::kw_dynamic_cast:     CastName = "dynamic_cast";     break;
+@@ -3436,7 +3494,10 @@ static ExpressionTrait ExpressionTraitFromTokKind(tok::TokenKind kind) {
+ }
+ 
+ ExprResult Parser::ParseTypeTrait() {
+-  tok::TokenKind Kind = Tok.getKind();
++  return ParseTypeTrait(TypeTraitFromTokKind(Tok.getKind()));
++}
++
++ExprResult Parser::ParseTypeTrait(TypeTrait Trait) {
+ 
+   SourceLocation Loc = ConsumeToken();
+ 
+@@ -3474,7 +3535,7 @@ ExprResult Parser::ParseTypeTrait() {
+ 
+   SourceLocation EndLoc = Parens.getCloseLocation();
+ 
+-  return Actions.ActOnTypeTrait(TypeTraitFromTokKind(Kind), Loc, Args, EndLoc);
++  return Actions.ActOnTypeTrait(Trait, Loc, Args, EndLoc);
+ }
+ 
+ ExprResult Parser::ParseArrayTypeTrait() {
+diff --git a/clang/lib/Sema/SemaCast.cpp b/clang/lib/Sema/SemaCast.cpp
+index 13383762..8d5a676a 100644
+--- a/clang/lib/Sema/SemaCast.cpp
++++ b/clang/lib/Sema/SemaCast.cpp
+@@ -355,6 +355,64 @@ Sema::BuildCXXNamedCast(SourceLocation OpLoc, tok::TokenKind Kind,
+   switch (Kind) {
+   default: llvm_unreachable("Unknown C++ cast!");
+ 
++  case tok::identifier: {
++    assert(getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx"));
++    if (!TypeDependent) {
++      auto Src = DefaultFunctionArrayLvalueConversion(E);
++      if (Src.isInvalid())
++        return ExprError();
++      QualType From = Src.get()->getType();
++      auto record = [](QualType T) -> CXXRecordDecl * {
++        auto *P = T->getAs<PointerType>();
++        return P && P->isManagedHandle()
++                   ? P->getPointeeType()->getAsCXXRecordDecl()
++                   : nullptr;
++      };
++      auto object = [](CXXRecordDecl *R) {
++        return R && R->getQualifiedNameAsString() == "Platform::Object";
++      };
++      auto interface = [](CXXRecordDecl *R) {
++        for (const auto *D : R->redecls())
++          for (const auto *A : D->specific_attrs<AnnotateAttr>())
++            if (A->getAnnotation() == "ms_interface")
++              return true;
++        return false;
++      };
++      auto value = [](QualType T) {
++        if (T->isArithmeticType() || T->isEnumeralType())
++          return true;
++        if (auto *R = T->getAsCXXRecordDecl())
++          for (const auto *A : R->specific_attrs<AnnotateAttr>())
++            if (A->getAnnotation() == "ms_value")
++              return true;
++        return false;
++      };
++      auto *FromRec = record(From), *ToRec = record(DestType);
++      bool Valid = false;
++      if (FromRec && ToRec)
++        Valid = declaresSameEntity(FromRec, ToRec) || object(FromRec) ||
++                object(ToRec) || interface(FromRec) || interface(ToRec) ||
++                (FromRec->hasDefinition() && FromRec->isDerivedFrom(ToRec)) ||
++                (ToRec->hasDefinition() && ToRec->isDerivedFrom(FromRec));
++      else if (ToRec)
++        Valid = From->isNullPtrType() || (object(ToRec) && value(From));
++      else if (FromRec)
++        Valid = object(FromRec) && value(DestType);
++      else if ((From->isArithmeticType() || From->isEnumeralType()) &&
++               (DestType->isArithmeticType() || DestType->isEnumeralType()))
++        Valid = true;
++      if (!Valid)
++        return ExprError(
++            Diag(OpLoc, getDiagnostics().getCustomDiagID(
++                            DiagnosticsEngine::Error,
++                            "safe_cast cannot convert from %0 to %1"))
++            << From << DestType);
++      Op.SrcExpr = Src;
++    }
++    return Op.complete(CXXDynamicCastExpr::Create(
++        Context, Op.ResultType, Op.ValueKind, CK_WinRTChecked, Op.SrcExpr.get(),
++        &Op.BasePath, DestTInfo, OpLoc, Parens.getEnd(), AngleBrackets));
++  }
+   case tok::kw_addrspace_cast:
+     if (!TypeDependent) {
+       Op.CheckAddrspaceCast();
+@@ -969,6 +1027,15 @@ void CastOperation::CheckDynamicCast() {
+     return;
+   }
+ 
++  if (Self.getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++      DestPointer && DestPointer->isManagedHandle() && DestRecord &&
++      SrcType->castAs<PointerType>()->isManagedHandle() &&
++      cast<CXXRecordDecl>(SrcRecord->getDecl())->isMicrosoftReferenceType() &&
++      cast<CXXRecordDecl>(DestRecord->getDecl())->isMicrosoftReferenceType()) {
++    Kind = CK_Dynamic;
++    return;
++  }
++
+   // C++ 5.2.7p6: Otherwise, v shall be [polymorphic].
+   const RecordDecl *SrcDecl = SrcRecord->getDecl()->getDefinition();
+   assert(SrcDecl && "Definition missing");
+diff --git a/clang/lib/Sema/SemaExprCXX.cpp b/clang/lib/Sema/SemaExprCXX.cpp
+index 329c22b1..346049d1 100644
+--- a/clang/lib/Sema/SemaExprCXX.cpp
++++ b/clang/lib/Sema/SemaExprCXX.cpp
+@@ -5062,6 +5062,11 @@ Sema::PerformImplicitConversion(Expr *From, QualType ToType,
+                                /*BasePath=*/nullptr, CCK).get();
+     break;
+ 
++  case ICK_WinRT_String_Literal:
++    From = ImpCastExprToType(From, ToType, CK_WinRTStringLiteral, VK_PRValue,
++                             nullptr, CCK)
++               .get();
++    break;
+   case ICK_Compatible_Conversion:
+     From = ImpCastExprToType(From, ToType, CK_NoOp, From->getValueKind(),
+                              /*BasePath=*/nullptr, CCK).get();
+diff --git a/clang/lib/Sema/SemaExprMember.cpp b/clang/lib/Sema/SemaExprMember.cpp
+index 62ecc52c..7efa5a6c 100644
+--- a/clang/lib/Sema/SemaExprMember.cpp
++++ b/clang/lib/Sema/SemaExprMember.cpp
+@@ -306,6 +306,23 @@ bool Sema::isPotentialImplicitMemberAccess(const CXXScopeSpec &SS,
+ ExprResult Sema::BuildPossibleImplicitMemberExpr(
+     const CXXScopeSpec &SS, SourceLocation TemplateKWLoc, LookupResult &R,
+     const TemplateArgumentListInfo *TemplateArgs, const Scope *S) {
++  if (getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++      R.isSingleResult()) {
++    if (auto *PD = dyn_cast<MSPropertyDecl>(R.getFoundDecl())) {
++      auto *DC = cast<CXXRecordDecl>(PD->getDeclContext());
++      auto Methods =
++          DC->lookup(PD->hasGetter() ? PD->getGetterId() : PD->getSetterId());
++      if (Methods.isSingleResult()) {
++        auto *M = dyn_cast<CXXMethodDecl>(Methods.front());
++        if (M && M->isStatic()) {
++          CheckMemberAccess(R.getNameLoc(), DC, R.begin().getPair());
++          return new (Context) MSPropertyRefExpr(
++              nullptr, PD, false, Context.PseudoObjectTy, VK_LValue,
++              SS.getWithLocInContext(Context), R.getNameLoc());
++        }
++      }
++    }
++  }
+   switch (IMAKind Classification = ClassifyImplicitMemberAccess(*this, R)) {
+   case IMA_Instance:
+   case IMA_Mixed:
+diff --git a/clang/lib/Sema/SemaLookup.cpp b/clang/lib/Sema/SemaLookup.cpp
+index 1836da2..4aa8834 100644
+--- a/clang/lib/Sema/SemaLookup.cpp
++++ b/clang/lib/Sema/SemaLookup.cpp
+@@ -268,6 +268,10 @@ static inline unsigned getIDNS(Sema::LookupNameKind NameKind,
+     IDNS = Decl::IDNS_Type | Decl::IDNS_Namespace;
+     break;
+ 
++  case Sema::LookupWinRTAccessorQualifier:
++    IDNS = Decl::IDNS_Ordinary | Decl::IDNS_Type | Decl::IDNS_Namespace;
++    break;
++
+   case Sema::LookupNamespaceName:
+     IDNS = Decl::IDNS_Namespace;
+     break;
+@@ -657,6 +661,23 @@ void LookupResult::resolveKind() {
+     ResultKind = LookupResultKind::Found;
+ }
+ 
++bool LookupResult::isWinRTAccessorQualifier(const NamedDecl *D) const {
++  const auto *Property = dyn_cast<MSPropertyDecl>(D->getUnderlyingDecl());
++  if (!Property)
++    return getSema().isAcceptableNestedNameSpecifier(D);
++
++  const auto *Owner = dyn_cast<CXXRecordDecl>(Property->getDeclContext());
++  if (!Owner)
++    return false;
++  if (Owner->isMicrosoftReferenceType())
++    return true;
++  for (const auto *Redecl : Owner->redecls())
++    for (const auto *Attr : Redecl->specific_attrs<AnnotateAttr>())
++      if (Attr->getAnnotation() == "ms_value")
++        return true;
++  return false;
++}
++
+ void LookupResult::addDeclsFromBasePaths(const CXXBasePaths &P) {
+   CXXBasePaths::const_paths_iterator I, E;
+   for (I = P.begin(), E = P.end(); I != E; ++I)
+@@ -2529,17 +2550,16 @@ bool Sema::LookupQualifiedName(LookupResult &R, DeclContext *LookupCtx,
+   // Perform lookup into our base classes.
+ 
+   DeclarationName Name = R.getLookupName();
+-  unsigned IDNS = R.getIdentifierNamespace();
+ 
+   // Look for this member in our base classes.
+-  auto BaseCallback = [Name, IDNS](const CXXBaseSpecifier *Specifier,
++  auto BaseCallback = [Name, &R](const CXXBaseSpecifier *Specifier,
+                                    CXXBasePath &Path) -> bool {
+     CXXRecordDecl *BaseRecord = Specifier->getType()->getAsCXXRecordDecl();
+     // Drop leading non-matching lookup results from the declaration list so
+     // we don't need to consider them again below.
+     for (Path.Decls = BaseRecord->lookup(Name).begin();
+          Path.Decls != Path.Decls.end(); ++Path.Decls) {
+-      if ((*Path.Decls)->isInIdentifierNamespace(IDNS))
++      if (R.matchesLookupKind(*Path.Decls))
+         return true;
+     }
+     return false;
+@@ -2565,7 +2585,7 @@ bool Sema::LookupQualifiedName(LookupResult &R, DeclContext *LookupCtx,
+   // Check whether the given lookup result contains only static members.
+   auto HasOnlyStaticMembers = [&](DeclContext::lookup_iterator Result) {
+     for (DeclContext::lookup_iterator I = Result, E = I.end(); I != E; ++I)
+-      if ((*I)->isInIdentifierNamespace(IDNS) && (*I)->isCXXInstanceMember())
++      if (R.matchesLookupKind(*I) && (*I)->isCXXInstanceMember())
+         return false;
+     return true;
+   };
+@@ -2582,7 +2602,7 @@ bool Sema::LookupQualifiedName(LookupResult &R, DeclContext *LookupCtx,
+     auto Next = [&](Iterator &It, Iterator End) -> Result {
+       while (It != End) {
+         NamedDecl *ND = *It++;
+-        if (!ND->isInIdentifierNamespace(IDNS))
++        if (!R.matchesLookupKind(ND))
+           continue;
+ 
+         // C++ [temp.local]p3:
+diff --git a/clang/lib/Sema/SemaOverload.cpp b/clang/lib/Sema/SemaOverload.cpp
+index e660f122..b67299c9 100644
+--- a/clang/lib/Sema/SemaOverload.cpp
++++ b/clang/lib/Sema/SemaOverload.cpp
+@@ -173,6 +173,7 @@ ImplicitConversionRank clang::GetConversionRank(ImplicitConversionKind Kind) {
+       ICR_Conversion,
+       ICR_HLSL_Scalar_Widening,
+       ICR_HLSL_Scalar_Widening,
++      ICR_Conversion,
+   };
+   static_assert(std::size(Rank) == (int)ICK_Num_Conversion_Kinds);
+   return Rank[(int)Kind];
+@@ -237,6 +238,7 @@ static const char *GetImplicitConversionName(ImplicitConversionKind Kind) {
+       "Non-decaying array conversion",
+       "HLSL vector splat",
+       "HLSL matrix splat",
++      "Windows Runtime string literal",
+   };
+   static_assert(std::size(Name) == (int)ICK_Num_Conversion_Kinds);
+   return Name[Kind];
+@@ -2329,6 +2331,25 @@ static bool tryOverflowBehaviorTypeConversion(Sema &S, Expr *From,
+                                               StandardConversionSequence &SCS,
+                                               bool CStyle);
+ 
++static bool isWinRTStringLiteral(Sema &S, Expr *From, QualType To) {
++  if (!S.getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx"))
++    return false;
++  auto *Ptr = To->getAs<PointerType>();
++  if (!Ptr || !Ptr->isManagedHandle())
++    return false;
++  From = From->IgnoreParens();
++  if (auto *Capture = dyn_cast<OpaqueValueExpr>(From))
++    if (auto *Source = Capture->getSourceExpr())
++      From = Source->IgnoreParens();
++  if (!isa<StringLiteral>(From))
++    return false;
++  auto *R = Ptr->getPointeeType()->getAsCXXRecordDecl();
++  return R && llvm::any_of(R->specific_attrs<AnnotateAttr>(),
++                           [](const AnnotateAttr *A) {
++                             return A->getAnnotation() == "ms_winrt_string";
++                           });
++}
++
+ /// IsStandardConversion - Determines whether there is a standard
+ /// conversion sequence (C++ [conv], C++ [over.ics.scs]) from the
+ /// expression From to the type ToType. Standard conversion sequences
+@@ -2565,6 +2586,9 @@ static bool IsStandardConversion(Sema &S, Expr* From, QualType ToType,
+   } else if (AllowObjCWritebackConversion &&
+              S.ObjC().isObjCWritebackConversion(FromType, ToType, FromType)) {
+     SCS.Second = ICK_Writeback_Conversion;
++  } else if (isWinRTStringLiteral(S, From, ToType)) {
++    SCS.Second = ICK_WinRT_String_Literal;
++    FromType = ToType.getUnqualifiedType();
+   } else if (S.IsPointerConversion(From, FromType, ToType, InOverloadResolution,
+                                    FromType, IncompatibleObjC)) {
+     // Pointer conversions (C++ 4.10).
+@@ -6465,6 +6489,7 @@ static bool CheckConvertedConstantConversions(Sema &S,
+   case ICK_Zero_Event_Conversion:
+   case ICK_C_Only_Conversion:
+   case ICK_Incompatible_Pointer_Conversion:
++  case ICK_WinRT_String_Literal:
+   case ICK_Fixed_Point_Conversion:
+   case ICK_HLSL_Vector_Truncation:
+   case ICK_HLSL_Matrix_Truncation:
+diff --git a/clang/lib/Sema/SemaPseudoObject.cpp b/clang/lib/Sema/SemaPseudoObject.cpp
+index 66736670..c9f5acea 100644
+--- a/clang/lib/Sema/SemaPseudoObject.cpp
++++ b/clang/lib/Sema/SemaPseudoObject.cpp
+@@ -35,6 +35,7 @@
+ #include "clang/Basic/CharInfo.h"
+ #include "clang/Lex/Preprocessor.h"
+ #include "clang/Sema/Initialization.h"
++#include "clang/Sema/Lookup.h"
+ #include "clang/Sema/ScopeInfo.h"
+ #include "clang/Sema/SemaObjC.h"
+ 
+@@ -82,7 +83,8 @@ namespace {
+           refExpr->getRBracket());
+     }
+     Expr *rebuildMSPropertyRefExpr(MSPropertyRefExpr *refExpr) {
+-      assert(refExpr->getBaseExpr());
++      if (!refExpr->getBaseExpr())
++        return refExpr;
+ 
+       return new (S.Context) MSPropertyRefExpr(
+           SpecificCallback(refExpr->getBaseExpr(), 0),
+@@ -337,6 +339,7 @@ namespace {
+  };
+ 
+  class MSPropertyOpBuilder : public PseudoOpBuilder {
++   ExprResult accessor(IdentifierInfo *Id);
+    MSPropertyRefExpr *RefExpr;
+    OpaqueValueExpr *InstanceBase;
+    SmallVector<Expr *, 4> CallArgs;
+@@ -353,6 +356,15 @@ namespace {
+      RefExpr = getBaseMSProperty(refExpr);
+    }
+ 
++   bool isWinRTEvent() const {
++     return llvm::any_of(
++         RefExpr->getPropertyDecl()->specific_attrs<AnnotateAttr>(),
++         [](const AnnotateAttr *A) {
++           return A->getAnnotation() == "ms_event";
++         });
++   }
++   ExprResult buildEvent(Scope *Sc, SourceLocation Loc, BinaryOperatorKind Op,
++                         Expr *LHS, Expr *RHS);
+    Expr *rebuildAndCaptureObject(Expr *) override;
+    ExprResult buildGet() override;
+    ExprResult buildSet(Expr *op, SourceLocation, bool) override;
+@@ -1365,7 +1377,8 @@ MSPropertyOpBuilder::getBaseMSProperty(MSPropertySubscriptExpr *E) {
+ }
+ 
+ Expr *MSPropertyOpBuilder::rebuildAndCaptureObject(Expr *syntacticBase) {
+-  InstanceBase = capture(RefExpr->getBaseExpr());
++  InstanceBase =
++      RefExpr->getBaseExpr() ? capture(RefExpr->getBaseExpr()) : nullptr;
+   for (Expr *&Arg : CallArgs)
+     Arg = capture(Arg);
+   syntacticBase = Rebuilder(S, [=](Expr *, unsigned Idx) -> Expr * {
+@@ -1381,22 +1394,67 @@ Expr *MSPropertyOpBuilder::rebuildAndCaptureObject(Expr *syntacticBase) {
+   return syntacticBase;
+ }
+ 
++ExprResult MSPropertyOpBuilder::accessor(IdentifierInfo *Id) {
++  auto Loc = RefExpr->getMemberLoc();
++  CXXScopeSpec SS;
++  SS.Adopt(RefExpr->getQualifierLoc());
++  if (!InstanceBase) {
++    LookupResult R(S, Id, Loc, Sema::LookupMemberName);
++    if (!S.LookupQualifiedName(R, RefExpr->getPropertyDecl()->getDeclContext()))
++      return ExprError();
++    return S.BuildDeclarationNameExpr(SS, R, false);
++  }
++  UnqualifiedId Name;
++  Name.setIdentifier(Id, Loc);
++  return S.ActOnMemberAccessExpr(S.getCurScope(), InstanceBase, {},
++                                 RefExpr->isArrow() ? tok::arrow : tok::period,
++                                 SS, {}, Name, nullptr);
++}
++
++ExprResult MSPropertyOpBuilder::buildEvent(Scope *Sc, SourceLocation Loc,
++                                           BinaryOperatorKind Op, Expr *LHS,
++                                           Expr *RHS) {
++  if (Op != BO_AddAssign && Op != BO_SubAssign) {
++    S.Diag(Loc, S.getDiagnostics().getCustomDiagID(
++                    DiagnosticsEngine::Error, "event %0 requires '+=' or '-='"))
++        << RefExpr->getPropertyDecl();
++    return ExprError();
++  }
++  Expr *Base = rebuildAndCaptureObject(LHS);
++  auto *Arg = capture(RHS);
++  auto *Decl = RefExpr->getPropertyDecl();
++  auto Method =
++      accessor(Op == BO_AddAssign ? Decl->getGetterId() : Decl->getSetterId());
++  if (Method.isInvalid())
++    return ExprError();
++  Expr *Args[] = {Arg};
++  auto Call = S.BuildCallExpr(Sc, Method.get(), Loc, Args, RHS->getEndLoc());
++  if (Call.isInvalid())
++    return ExprError();
++  if (Call.get()->getType()->isVoidType())
++    addSemanticExpr(Call.get());
++  else
++    addResultSemanticExpr(Call.get());
++  return complete(CompoundAssignOperator::Create(
++      S.Context, Base, Arg, Op, Call.get()->getType(), VK_PRValue, OK_Ordinary,
++      Loc, S.CurFPFeatureOverrides(), Decl->getType(), Call.get()->getType()));
++}
++
+ ExprResult MSPropertyOpBuilder::buildGet() {
++  if (isWinRTEvent()) {
++    S.Diag(RefExpr->getMemberLoc(),
++           S.getDiagnostics().getCustomDiagID(DiagnosticsEngine::Error,
++                                              "event %0 requires '+=' or '-='"))
++        << RefExpr->getPropertyDecl();
++    return ExprError();
++  }
+   if (!RefExpr->getPropertyDecl()->hasGetter()) {
+     S.Diag(RefExpr->getMemberLoc(), diag::err_no_accessor_for_property)
+       << 0 /* getter */ << RefExpr->getPropertyDecl();
+     return ExprError();
+   }
+ 
+-  UnqualifiedId GetterName;
+-  const IdentifierInfo *II = RefExpr->getPropertyDecl()->getGetterId();
+-  GetterName.setIdentifier(II, RefExpr->getMemberLoc());
+-  CXXScopeSpec SS;
+-  SS.Adopt(RefExpr->getQualifierLoc());
+-  ExprResult GetterExpr =
+-      S.ActOnMemberAccessExpr(S.getCurScope(), InstanceBase, SourceLocation(),
+-                              RefExpr->isArrow() ? tok::arrow : tok::period, SS,
+-                              SourceLocation(), GetterName, nullptr);
++  ExprResult GetterExpr = accessor(RefExpr->getPropertyDecl()->getGetterId());
+   if (GetterExpr.isInvalid()) {
+     S.Diag(RefExpr->getMemberLoc(),
+            diag::err_cannot_find_suitable_accessor) << 0 /* getter */
+@@ -1417,15 +1475,7 @@ ExprResult MSPropertyOpBuilder::buildSet(Expr *op, SourceLocation sl,
+     return ExprError();
+   }
+ 
+-  UnqualifiedId SetterName;
+-  const IdentifierInfo *II = RefExpr->getPropertyDecl()->getSetterId();
+-  SetterName.setIdentifier(II, RefExpr->getMemberLoc());
+-  CXXScopeSpec SS;
+-  SS.Adopt(RefExpr->getQualifierLoc());
+-  ExprResult SetterExpr =
+-      S.ActOnMemberAccessExpr(S.getCurScope(), InstanceBase, SourceLocation(),
+-                              RefExpr->isArrow() ? tok::arrow : tok::period, SS,
+-                              SourceLocation(), SetterName, nullptr);
++  ExprResult SetterExpr = accessor(RefExpr->getPropertyDecl()->getSetterId());
+   if (SetterExpr.isInvalid()) {
+     S.Diag(RefExpr->getMemberLoc(),
+            diag::err_cannot_find_suitable_accessor) << 1 /* setter */
+@@ -1529,6 +1579,8 @@ ExprResult SemaPseudoObject::checkAssignment(Scope *S, SourceLocation opcLoc,
+   } else if (MSPropertyRefExpr *refExpr
+              = dyn_cast<MSPropertyRefExpr>(opaqueRef)) {
+     MSPropertyOpBuilder builder(SemaRef, refExpr, IsSimpleAssign);
++    if (builder.isWinRTEvent())
++      return builder.buildEvent(S, opcLoc, opcode, LHS, RHS);
+     return builder.buildAssignmentOperation(S, opcLoc, opcode, LHS, RHS);
+   } else if (MSPropertySubscriptExpr *RefExpr
+              = dyn_cast<MSPropertySubscriptExpr>(opaqueRef)) {
+diff --git a/clang/lib/Sema/SemaType.cpp b/clang/lib/Sema/SemaType.cpp
+index a1249aea..1355f11d 100644
+--- a/clang/lib/Sema/SemaType.cpp
++++ b/clang/lib/Sema/SemaType.cpp
+@@ -1834,18 +1834,6 @@ static QualType deduceOpenCLPointeeAddrSpace(Sema &S, QualType PointeeType) {
+   return PointeeType;
+ }
+ 
+-static bool isMicrosoftReferenceRecord(QualType T) {
+-  const auto *Record = T->getAsCXXRecordDecl();
+-  if (!Record)
+-    return false;
+-  for (const auto *Redecl : Record->redecls())
+-    for (const auto *Attr : Redecl->specific_attrs<AnnotateAttr>())
+-      if (Attr->getAnnotation() == "ms_ref" ||
+-          Attr->getAnnotation() == "ms_interface")
+-        return true;
+-  return false;
+-}
+-
+ QualType Sema::BuildPointerType(QualType T,
+                                 SourceLocation Loc, DeclarationName Entity) {
+   if (T->isReferenceType()) {
+@@ -4782,8 +4770,9 @@ static TypeSourceInfo *GetFullTypeForDeclarator(TypeProcessingState &state,
+         }
+       }
+ 
+-      if (LangOpts.hasMicrosoftComponentTypes() && !DeclType.Ptr.IsManagedHandle &&
+-          isMicrosoftReferenceRecord(T)) {
++      if (LangOpts.hasMicrosoftComponentTypes() &&
++          !DeclType.Ptr.IsManagedHandle && T->getAsCXXRecordDecl() &&
++          T->getAsCXXRecordDecl()->isMicrosoftReferenceType()) {
+         unsigned ID = S.getDiagnostics().getCustomDiagID(
+             DiagnosticsEngine::Error, "cannot form a native pointer to reference type %0");
+         S.Diag(DeclType.Loc, ID) << T;
+diff --git a/clang/lib/Sema/SemaTypeTraits.cpp b/clang/lib/Sema/SemaTypeTraits.cpp
+index e3ae6095..28f3c870 100644
+--- a/clang/lib/Sema/SemaTypeTraits.cpp
++++ b/clang/lib/Sema/SemaTypeTraits.cpp
+@@ -1253,6 +1253,21 @@ static bool EvaluateBooleanTypeTrait(Sema &S, TypeTrait Kind,
+   if (IsDependent)
+     return false;
+ 
++  if (Kind >= CX_WinClass) {
++    QualType T = Args[0]->getType();
++    if (Kind == CX_ValueClass && (T->isArithmeticType() || T->isEnumeralType()))
++      return true;
++    if (auto *R = T->getAsCXXRecordDecl()) {
++      auto AttrName = Kind == CX_WinClass       ? "ms_ref"
++                      : Kind == CX_WinInterface ? "ms_interface"
++                                                : "ms_value";
++      for (auto *D : R->redecls())
++        for (auto *A : D->specific_attrs<AnnotateAttr>())
++          if (A->getAnnotation() == AttrName)
++            return true;
++    }
++    return false;
++  }
+   if (Kind <= UTT_Last)
+     return EvaluateUnaryTypeTrait(S, Kind, KWLoc, Args[0]);
+ 
+diff --git a/clang/lib/Sema/SemaWinRT.cpp b/clang/lib/Sema/SemaWinRT.cpp
+index 5792f81..df051bc 100644
+--- a/clang/lib/Sema/SemaWinRT.cpp
++++ b/clang/lib/Sema/SemaWinRT.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "clang/AST/Attr.h"
+ #include "clang/AST/DeclCXX.h"
++#include "clang/AST/DeclTemplate.h"
+ #include "clang/Basic/FileManager.h"
+ #include "clang/Lex/Preprocessor.h"
+ #include "clang/Lex/PreprocessorOptions.h"
+@@ -59,9 +60,16 @@ struct Metadata {
+   StringRef Strings, Blobs;
+   unsigned Str = 0, Blob = 0, TypeIndex = 0, ScopeIndex = 0;
+   std::array<uint32_t, 64> Count{};
+-  std::array<unsigned, 12> Width{};
+-  std::array<StringRef, 12> Tables{};
++  std::array<unsigned, 43> Width{};
++  std::array<StringRef, 43> Tables{};
+   llvm::DenseMap<unsigned, llvm::APSInt> Constants;
++  llvm::DenseMap<unsigned, llvm::SmallVector<StringRef, 2>> Parameters;
++  llvm::DenseMap<unsigned, llvm::SmallVector<unsigned, 4>> Interfaces;
++  struct EventAccessor {
++    StringRef Name;
++    bool Add;
++  };
++  llvm::DenseMap<unsigned, EventAccessor> Events;
+   unsigned index(unsigned Table) const { return Count[Table] < 65536 ? 2 : 4; }
+   Cursor row(unsigned T, unsigned ID) const {
+     if (!ID || ID > Count[T])
+@@ -159,6 +167,13 @@ struct Metadata {
+             : 4;
+     unsigned ConstParent =
+         std::max({Count[4], Count[8], Count[23]}) < 16384 ? 2 : 4;
++    auto coded = [&](unsigned Bits, std::initializer_list<unsigned> IDs) {
++      for (unsigned ID : IDs)
++        if (Count[ID] >= (1U << (16 - Bits)))
++          return 4U;
++      return 2U;
++    };
++    auto GenericOwner = coded(1, {2, 6});
+     Width = {2 + Str + 3 * Guid,
+              ScopeIndex + 2 * Str,
+              4 + 2 * Str + TypeIndex + index(4) + index(6),
+@@ -170,11 +185,79 @@ struct Metadata {
+              4 + Str,
+              index(2) + TypeIndex,
+              MemberParent + Str + Blob,
+-             2 + ConstParent + Blob};
++             2 + ConstParent + Blob,
++             coded(5, {6,  4,  1,  2,  8,  9,  10, 0,  14, 23, 20,
++                       17, 26, 27, 32, 35, 38, 39, 40, 42, 44, 43}) +
++                 coded(3, {6, 10}) + Blob,
++             coded(1, {4, 8}) + Blob,
++             2 + coded(2, {2, 6, 32}) + Blob,
++             6 + index(2),
++             4 + index(4),
++             Blob,
++             index(2) + index(20),
++             index(20),
++             2 + Str + TypeIndex,
++             index(2) + index(23),
++             index(23),
++             2 + Str + Blob,
++             2 + index(6) + coded(1, {20, 23}),
++             index(2) + 2 * coded(1, {6, 10}),
++             Str,
++             Blob,
++             2 + coded(1, {4, 6}) + Str + index(26),
++             4 + index(4),
++             8,
++             4,
++             16 + Blob + 2 * Str,
++             4,
++             12,
++             12 + 2 * Blob + 2 * Str,
++             4 + index(35),
++             12 + index(35),
++             4 + Str + Blob,
++             8 + 2 * Str + coded(2, {38, 35, 39}),
++             8 + Str + coded(2, {38, 35, 39}),
++             2 * index(2),
++             4 + GenericOwner + Str};
+     for (unsigned I = 0; I < Tables.size(); ++I)
+       Tables[I] = T.take(size_t(Count[I]) * Width[I]);
+     if (!H.Good || !T.Good || Strings.empty() || Blobs.empty())
+       return false;
++    for (unsigned I = 1; I <= Count[24]; ++I) {
++      auto R = row(24, I);
++      unsigned Semantics = R.read(2), Method = R.read(index(6));
++      unsigned Owner = R.read(coded(1, {20, 23}));
++      if ((Owner & 1) || (Semantics != 8 && Semantics != 16))
++        continue;
++      auto Event = row(20, Owner >> 1);
++      Event.take(2);
++      auto N = string(Event);
++      if (!Event.Good || !Method || Method > Count[6] || N.empty())
++        return false;
++      Events.try_emplace(Method, EventAccessor{N, Semantics == 8});
++    }
++    for (unsigned I = 1; I <= Count[9]; ++I) {
++      auto R = row(9, I);
++      unsigned Owner = R.read(index(2));
++      unsigned Interface = R.read(TypeIndex);
++      if (!Owner || Owner > Count[2] || !Interface)
++        return false;
++      Interfaces[Owner].push_back(Interface);
++    }
++    for (unsigned I = 1; I <= Count[42]; ++I) {
++      auto P = row(42, I);
++      unsigned N = P.read(2);
++      P.take(2);
++      unsigned Owner = P.read(GenericOwner);
++      if (Owner & 1)
++        continue;
++      auto &Params = Parameters[Owner >> 1];
++      if (N != Params.size())
++        return false;
++      Params.push_back(string(P));
++      if (!P.Good)
++        return false;
++    }
+     for (unsigned I = 1; I <= Count[11]; ++I) {
+       auto R = row(11, I);
+       unsigned Kind = R.read(2), Owner = R.read(ConstParent);
+@@ -274,7 +357,14 @@ struct Import {
+   void declare(Metadata &M) {
+     for (unsigned I = 1; I <= M.Count[2]; ++I) {
+       auto T = M.type(I);
+-      if (T.NS.empty() || !identifier(T.Name) || (T.Flags & 7) > 1)
++      auto [Stem, Suffix] = T.Name.split('`');
++      unsigned Arity = 0;
++      const auto Params = M.Parameters.find(I);
++      if (!Suffix.empty() &&
++          (Suffix.getAsInteger(10, Arity) || !Arity ||
++           Params == M.Parameters.end() || Arity != Params->second.size()))
++        continue;
++      if (T.NS.empty() || !identifier(Stem) || (T.Flags & 7) > 1)
+         continue;
+       auto Name = (T.NS + "." + T.Name).str();
+       if (Types.contains(Name))
+@@ -282,11 +372,15 @@ struct Import {
+       auto *DC = space(T.NS);
+       if (!DC)
+         continue;
+-      auto *Id = &C.Idents.get(T.Name);
++      auto *Id = &C.Idents.get(Stem);
+       if (!DC->lookup(Id).empty())
+         continue;
+       TypeDecl *D;
+-      if (M.qualified(T.Extends) == "System.Enum") {
++      if (Name == "Platform.Boolean") {
++        D = TypedefDecl::Create(C, DC, {}, {}, Id,
++                                C.getTrivialTypeSourceInfo(C.BoolTy));
++      } else if (M.qualified(T.Extends) == "System.Enum" ||
++                 M.qualified(T.Extends) == "Platform.Enum") {
+         auto *E =
+             EnumDecl::Create(C, DC, {}, {}, Id, nullptr, true, true, true);
+         E->setIntegerType(C.IntTy);
+@@ -295,12 +389,36 @@ struct Import {
+         auto *R = CXXRecordDecl::Create(C, TagTypeKind::Class, DC, {}, {}, Id);
+         bool Value = M.qualified(T.Extends) == "System.ValueType" ||
+                      M.qualified(T.Extends) == "Platform.ValueType";
+-        R->addAttr(AnnotateAttr::CreateImplicit(
+-            C, Value ? "ms_value" : "ms_ref", nullptr, 0));
++        R->addAttr(AnnotateAttr::CreateImplicit(C,
++                                                T.Flags & 0x20 ? "ms_interface"
++                                                : Value        ? "ms_value"
++                                                               : "ms_ref",
++                                                nullptr, 0));
++        if (Name == "Platform.String")
++          R->addAttr(
++              AnnotateAttr::CreateImplicit(C, "ms_winrt_string", nullptr, 0));
+         D = R;
+       }
+       D->setImplicit();
+-      DC->addDecl(D);
++      if (Arity) {
++        auto *R = dyn_cast<CXXRecordDecl>(D);
++        if (!R)
++          continue;
++        llvm::SmallVector<NamedDecl *> Args;
++        for (auto Param : Params->second) {
++          auto *TP = TemplateTypeParmDecl::Create(
++              C, R, {}, {}, 0, Args.size(), &C.Idents.get(Param), true, false);
++          Args.push_back(TP);
++        }
++        auto *List =
++            TemplateParameterList::Create(C, {}, {}, Args, {}, nullptr);
++        auto *CT = ClassTemplateDecl::Create(C, DC, {}, Id, List, R);
++        CT->setImplicit();
++        R->setDescribedClassTemplate(CT);
++        DC->addDecl(CT);
++      } else {
++        DC->addDecl(D);
++      }
+       Types.try_emplace(Name, Entry{&M, I, D});
+     }
+   }
+@@ -316,10 +434,16 @@ struct Import {
+     auto *E = find(N);
+     if (!E)
+       return {};
++    if (auto *TD = dyn_cast<TypedefNameDecl>(E->D))
++      return Handle ? QualType()
++                    : C.getTypedefType(ElaboratedTypeKeyword::None, {}, TD);
+     auto T = C.getCanonicalTagType(cast<TagDecl>(E->D));
+     return Handle ? C.getPointerType(T, true) : QualType(T);
+   }
+-  QualType signature(Cursor &B, Metadata &M) {
++  QualType signature(Cursor &B, Metadata &M, CXXRecordDecl *Owner = nullptr,
++                     unsigned Depth = 0) {
++    if (Depth >= 64)
++      return {};
+     switch (B.read(1)) {
+     case 1:
+       return C.VoidTy;
+@@ -349,10 +473,55 @@ struct Import {
+       return C.DoubleTy;
+     case 14:
+       return named("Platform.String", true);
++    case 0x0f: {
++      auto P = signature(B, M, Owner, Depth + 1);
++      return P.isNull() ? QualType() : C.getPointerType(P);
++    }
++    case 0x1f:
++    case 0x20: {
++      auto Name = M.qualified(B.compressed());
++      if (Name != "System.Runtime.CompilerServices.IsConst" &&
++          Name != "Platform.Runtime.CompilerServices.IsConst")
++        return {};
++      auto T = signature(B, M, Owner, Depth + 1);
++      return T.isNull() ? T : T.withConst();
++    }
+     case 17:
+       return named(M.qualified(B.compressed()), false);
+     case 18:
+       return named(M.qualified(B.compressed()), true);
++    case 0x13: {
++      unsigned I = B.compressed();
++      auto *CT = Owner ? Owner->getDescribedClassTemplate() : nullptr;
++      if (!CT || I >= CT->getTemplateParameters()->size())
++        return {};
++      return C.getTypeDeclType(
++          cast<TemplateTypeParmDecl>(CT->getTemplateParameters()->getParam(I)));
++    }
++    case 0x15: {
++      unsigned Kind = B.read(1);
++      auto *E = find(M.qualified(B.compressed()));
++      auto *R = E ? dyn_cast<CXXRecordDecl>(E->D) : nullptr;
++      auto *CT = R ? R->getDescribedClassTemplate() : nullptr;
++      unsigned N = B.compressed();
++      if (!CT || (Kind != 0x11 && Kind != 0x12) ||
++          N != CT->getTemplateParameters()->size() || N > B.Bytes.size())
++        return {};
++      TemplateArgumentListInfo Args;
++      for (unsigned I = 0; I < N; ++I) {
++        auto Arg = signature(B, M, Owner, Depth + 1);
++        if (Arg.isNull() || Arg->isVoidType())
++          return {};
++        Args.addArgument(
++            S.getTrivialTemplateArgumentLoc(TemplateArgument(Arg), {}, {}));
++      }
++      auto T =
++          S.CheckTemplateIdType(ElaboratedTypeKeyword::None, TemplateName(CT),
++                                {}, Args, S.TUScope, false);
++      if (T.isNull())
++        return {};
++      return Kind == 0x12 ? C.getPointerType(T, true) : T;
++    }
+     case 28:
+       return named("Platform.Object", true);
+     default:
+@@ -361,50 +530,137 @@ struct Import {
+   }
+   struct Property {
+     QualType Type;
++    bool Event = false;
+     IdentifierInfo *Get = nullptr, *Set = nullptr;
+   };
++  void setParameters(CXXMethodDecl *D, ArrayRef<QualType> Params) {
++    llvm::SmallVector<ParmVarDecl *, 4> Args;
++    for (QualType P : Params) {
++      auto *Param =
++          ParmVarDecl::Create(C, D, {}, {}, nullptr, P,
++                              C.getTrivialTypeSourceInfo(P), SC_None, nullptr);
++      Param->setScopeInfo(0, Args.size());
++      D->getTypeSourceInfo()
++          ->getTypeLoc()
++          .castAs<FunctionProtoTypeLoc>()
++          .setParam(Args.size(), Param);
++      Args.push_back(Param);
++    }
++    D->setParams(Args);
++  }
++  void addDelegateConstructor(CXXRecordDecl *R, CXXMethodDecl *Invoke) {
++    auto *TP = TemplateTypeParmDecl::Create(
++        C, R, {}, {}, R->getDescribedClassTemplate() ? 1 : 0, 0,
++        &C.Idents.get("Receiver"), true, false);
++    auto Receiver = C.getTypeDeclType(TP);
++    QualType Params[] = {
++        C.getPointerType(Receiver, true),
++        C.getMemberPointerType(Invoke->getType(),
++                               NestedNameSpecifier(Receiver.getTypePtr()),
++                               nullptr)};
++    auto Name =
++        C.DeclarationNames.getCXXConstructorName(C.getCanonicalTagType(R));
++    FunctionProtoType::ExtProtoInfo EPI;
++    EPI.ExtInfo =
++        EPI.ExtInfo.withCallingConv(C.getDefaultCallingConvention(false, true));
++    auto Ty = C.getFunctionType(C.VoidTy, Params, EPI);
++    auto *D = CXXConstructorDecl::Create(
++        C, R, {}, DeclarationNameInfo(Name, {}), Ty,
++        C.getTrivialTypeSourceInfo(Ty), ExplicitSpecifier(), false, false,
++        false, ConstexprSpecKind::Unspecified);
++    D->setImplicit();
++    D->setAccess(AS_public);
++    setParameters(D, Params);
++    NamedDecl *TemplateParams[] = {TP};
++    auto *List =
++        TemplateParameterList::Create(C, {}, {}, TemplateParams, {}, nullptr);
++    auto *FT = FunctionTemplateDecl::Create(C, R, {}, Name, List, D);
++    TP->setDeclContext(FT->getTemplatedDecl());
++    FT->setImplicit();
++    FT->setAccess(AS_public);
++    D->setDescribedFunctionTemplate(FT);
++    R->addDecl(FT);
++  }
+   void method(CXXRecordDecl *R, Metadata &M, unsigned ID,
+               llvm::StringMap<Property> &Properties) {
+     auto Row = M.row(6, ID);
+     Row.take(6);
+     unsigned Flags = Row.read(2);
+     auto N = M.string(Row);
+-    if ((Flags & 7) != 6 || !identifier(N))
++    bool Constructor = N == ".ctor" && (Flags & 0x1800) == 0x1800;
++    if ((Flags & 7) != 6 || (!Constructor && !identifier(N)))
+       return;
+     auto B = M.blob(Row);
+     unsigned Call = B.read(1);
+     if (Call & ~0x20U)
+       return;
+     unsigned Count = B.compressed();
+-    auto Result = signature(B, M);
++    unsigned ParamBegin = Row.read(M.index(8));
++    auto Param = M.row(8, ParamBegin);
++    Param.take(2);
++    if (Param.Good && Param.read(2) == 0)
++      ++ParamBegin;
++    auto Result = signature(B, M, R);
+     if (Result.isNull() || Count > B.Bytes.size())
+       return;
+     llvm::SmallVector<QualType, 4> Params;
+     for (unsigned I = 0; I < Count; ++I) {
+-      auto P = signature(B, M);
++      bool Out =
++          !B.Bytes.empty() && static_cast<uint8_t>(B.Bytes.front()) == 0x10;
++      if (Out) {
++        auto Param = M.row(8, ParamBegin + I);
++        unsigned Attrs = Param.read(2);
++        if (Param.read(2) != I + 1 || !(Attrs & 2))
++          return;
++        B.take(1);
++      }
++      auto P = signature(B, M, R);
+       if (P.isNull() || P->isVoidType())
+         return;
+-      Params.push_back(P);
++      Params.push_back(Out ? C.getPointerType(P) : P);
+     }
+     if (!B.Good || !B.Bytes.empty())
+       return;
+-    auto *Id = &C.Idents.get(N);
+-    auto Ty = C.getFunctionType(Result, Params, {});
+-    auto *D =
+-        CXXMethodDecl::Create(C, R, {}, DeclarationNameInfo(Id, {}), Ty,
+-                              nullptr, Flags & 16 ? SC_Static : SC_None, false,
+-                              false, ConstexprSpecKind::Unspecified, {});
++    IdentifierInfo *Id = nullptr;
++    FunctionProtoType::ExtProtoInfo EPI;
++    EPI.ExtInfo = EPI.ExtInfo.withCallingConv(
++        C.getDefaultCallingConvention(false, !(Flags & 16)));
++    auto Ty = C.getFunctionType(Result, Params, EPI);
++    auto *TSI = C.getTrivialTypeSourceInfo(Ty);
++    CXXMethodDecl *D;
++    if (Constructor) {
++      if (!Result->isVoidType() || (Flags & 16))
++        return;
++      auto Name =
++          C.DeclarationNames.getCXXConstructorName(C.getCanonicalTagType(R));
++      D = CXXConstructorDecl::Create(C, R, {}, DeclarationNameInfo(Name, {}),
++                                     Ty, TSI, ExplicitSpecifier(), false, false,
++                                     false, ConstexprSpecKind::Unspecified);
++    } else {
++      Id = &C.Idents.get(N);
++      D = CXXMethodDecl::Create(C, R, {}, DeclarationNameInfo(Id, {}), Ty, TSI,
++                                Flags & 16 ? SC_Static : SC_None, false, false,
++                                ConstexprSpecKind::Unspecified, {});
++    }
+     D->setImplicit();
+     D->setAccess(AS_public);
+-    llvm::SmallVector<ParmVarDecl *, 4> Args;
+-    for (QualType P : Params) {
+-      auto *Param = ParmVarDecl::Create(C, D, {}, {}, nullptr, P, nullptr,
+-                                        SC_None, nullptr);
+-      Param->setScopeInfo(0, Args.size());
+-      Args.push_back(Param);
+-    }
+-    D->setParams(Args);
++    setParameters(D, Params);
++    if ((Flags & 0x40) && !D->isStatic())
++      D->setVirtualAsWritten(true);
+     R->addDecl(D);
++    if (auto It = M.Events.find(ID); It != M.Events.end()) {
++      if (!Id || Params.size() != 1 || !identifier(It->second.Name))
++        return;
++      auto &P = Properties[It->second.Name];
++      P.Event = true;
++      if (It->second.Add) {
++        P.Get = Id;
++        P.Type = Params.front();
++      } else {
++        P.Set = Id;
++      }
++      return;
++    }
+     if (!(Flags & 0x800) || N.size() <= 4)
+       return;
+     if (N.starts_with("get_") && Params.empty() && !Result->isVoidType()) {
+@@ -464,57 +720,149 @@ struct Import {
+   void finish(Entry &E) {
+     auto *R = dyn_cast<CXXRecordDecl>(E.D);
+     if (!R) {
+-      defineEnum(cast<EnumDecl>(E.D), E);
++      if (auto *ED = dyn_cast<EnumDecl>(E.D))
++        defineEnum(ED, E);
+       return;
+     }
+     auto &M = *E.File;
+     auto T = M.type(E.Row);
+     R->startDefinition();
+-    if (auto *Parent = find(M.qualified(T.Extends));
+-        Parent && Parent->State == Entry::Done) {
+-      if (auto *Base = dyn_cast<CXXRecordDecl>(Parent->D)) {
+-        auto *Info = C.getTrivialTypeSourceInfo(C.getCanonicalTagType(Base));
+-        CXXBaseSpecifier B({}, false, true, AS_public, Info, {});
+-        const CXXBaseSpecifier *Ptr = &B;
+-        R->setBases(&Ptr, 1);
++    llvm::SmallVector<CXXBaseSpecifier> Specs;
++    llvm::SmallVector<const CXXBaseSpecifier *> Bases;
++    auto addBase = [&](unsigned Token, bool Interface) {
++      auto *Parent = baseEntry(M, Token);
++      if (!Parent || Parent->State != Entry::Done ||
++          !isa<CXXRecordDecl>(Parent->D))
++        return;
++      QualType Ty = C.getCanonicalTagType(cast<CXXRecordDecl>(Parent->D));
++      if ((Token & 3) == 2) {
++        auto Row = M.row(27, Token >> 2);
++        auto B = M.blob(Row);
++        Ty = signature(B, M, R);
++        if (Ty.isNull() || !Ty->isPointerType() || !B.Good || !B.Bytes.empty())
++          return;
++        Ty = Ty->getPointeeType();
++        if (!Ty->isDependentType() && !S.isCompleteType({}, Ty))
++          return;
+       }
+-    }
++      if (llvm::none_of(Specs, [&](const CXXBaseSpecifier &B) {
++            return C.hasSameType(B.getType(), Ty);
++          }))
++        Specs.emplace_back(SourceRange(), Interface, true, AS_public,
++                           C.getTrivialTypeSourceInfo(Ty), SourceLocation());
++    };
++    addBase(T.Extends, false);
++    if (auto It = M.Interfaces.find(E.Row); It != M.Interfaces.end())
++      for (unsigned Token : It->second)
++        addBase(Token, true);
++    for (auto &B : Specs)
++      Bases.push_back(&B);
++    if (!Bases.empty())
++      R->setBases(Bases.data(), Bases.size());
+     unsigned End =
+         E.Row == M.Count[2] ? M.Count[6] + 1 : M.type(E.Row + 1).Methods;
++    unsigned FieldEnd =
++        E.Row == M.Count[2] ? M.Count[4] + 1 : M.type(E.Row + 1).Fields;
++    if (T.Fields && FieldEnd <= M.Count[4] + 1) {
++      for (unsigned I = T.Fields; I < FieldEnd; ++I) {
++        auto F = M.row(4, I);
++        unsigned Flags = F.read(2);
++        auto Name = M.string(F);
++        if ((Flags & 7) != 6 || (Flags & 16) || !identifier(Name))
++          continue;
++        auto B = M.blob(F);
++        if (B.read(1) != 6)
++          continue;
++        auto Ty = signature(B, M, R);
++        if (Ty.isNull() || Ty->isVoidType() || !B.Good || !B.Bytes.empty())
++          continue;
++        if (Flags & 0x20)
++          Ty = Ty.withConst();
++        auto *FD = FieldDecl::Create(C, R, {}, {}, &C.Idents.get(Name), Ty,
++                                     C.getTrivialTypeSourceInfo(Ty), nullptr,
++                                     false, ICIS_NoInit);
++        FD->setAccess(AS_public);
++        FD->setImplicit();
++        R->addDecl(FD);
++      }
++    }
+     llvm::StringMap<Property> Properties;
+     if (T.Methods > 0 && End <= M.Count[6] + 1)
+       for (unsigned I = T.Methods; I < End; ++I)
+         method(R, M, I, Properties);
++    if (M.qualified(T.Extends) == "System.MulticastDelegate") {
++      for (auto *Decl : R->lookup(&C.Idents.get("Invoke")))
++        if (auto *Invoke = dyn_cast<CXXMethodDecl>(Decl)) {
++          addDelegateConstructor(R, Invoke);
++          break;
++        }
++    }
+     for (auto &It : Properties) {
+       auto *Name = &C.Idents.get(It.getKey());
+       if (!R->lookup(Name).empty())
+         continue;
+       auto &P = It.second;
+-      auto *PD = MSPropertyDecl::Create(C, R, {}, Name, P.Type, nullptr, {},
++      if (P.Type.isNull() || (P.Event && (!P.Get || !P.Set)))
++        continue;
++      auto *PD = MSPropertyDecl::Create(C, R, {}, Name, P.Type,
++                                        C.getTrivialTypeSourceInfo(P.Type), {},
+                                         P.Get, P.Set);
++      if (P.Event)
++        PD->addAttr(AnnotateAttr::CreateImplicit(C, "ms_event", nullptr, 0));
+       PD->setAccess(AS_public);
+       PD->setImplicit();
+       R->addDecl(PD);
+     }
+     R->completeDefinition();
+   }
+-  void define(Entry &E) {
+-    llvm::SmallVector<Entry *> Chain;
+-    Entry *P = &E;
+-    while (P && P->State == Entry::New) {
+-      P->State = Entry::Defining;
+-      Chain.push_back(P);
+-      P = find(P->File->qualified(P->File->type(P->Row).Extends));
++  Entry *baseEntry(Metadata &M, unsigned Token) {
++    if ((Token & 3) == 2) {
++      auto Spec = M.row(27, Token >> 2);
++      auto B = M.blob(Spec);
++      if (B.read(1) != 0x15 || B.read(1) != 0x12)
++        return nullptr;
++      Token = B.compressed();
++      if (!B.Good)
++        return nullptr;
+     }
+-    if (P && P->State == Entry::Defining)
+-      S.Diag(SourceLocation(),
+-             S.getDiagnostics().getCustomDiagID(
+-                 DiagnosticsEngine::Error,
+-                 "cyclic base type in Windows Runtime metadata at %0"))
+-          << P->D;
+-    for (auto *Part : llvm::reverse(Chain)) {
+-      finish(*Part);
+-      Part->State = Entry::Done;
++    return find(M.qualified(Token));
++  }
++  void define(Entry &E) {
++    if (E.State != Entry::New)
++      return;
++    struct Frame {
++      Entry *Item;
++      unsigned Next;
++    };
++    llvm::SmallVector<Frame> Stack{{&E, 0}};
++    E.State = Entry::Defining;
++    while (!Stack.empty()) {
++      auto &F = Stack.back();
++      auto &M = *F.Item->File;
++      auto It = M.Interfaces.find(F.Item->Row);
++      unsigned N = It == M.Interfaces.end() ? 0 : It->second.size();
++      if (F.Next > N) {
++        finish(*F.Item);
++        F.Item->State = Entry::Done;
++        Stack.pop_back();
++        continue;
++      }
++      unsigned Token =
++          F.Next ? It->second[F.Next - 1] : M.type(F.Item->Row).Extends;
++      ++F.Next;
++      auto *Parent = baseEntry(M, Token);
++      if (!Parent || Parent->State == Entry::Done)
++        continue;
++      if (Parent->State == Entry::Defining) {
++        S.Diag(SourceLocation(),
++               S.getDiagnostics().getCustomDiagID(
++                   DiagnosticsEngine::Error,
++                   "cyclic base type in Windows Runtime metadata at %0"))
++            << Parent->D;
++        continue;
++      }
++      Parent->State = Entry::Defining;
++      Stack.push_back({Parent, 0});
+     }
+   }
+ };
+diff --git a/clang/lib/Sema/TreeTransform.h b/clang/lib/Sema/TreeTransform.h
+index 11cd159c..43261f57 100644
+--- a/clang/lib/Sema/TreeTransform.h
++++ b/clang/lib/Sema/TreeTransform.h
+@@ -5753,7 +5753,10 @@ QualType TreeTransform<Derived>::TransformPointerType(TypeLocBuilder &TLB,
+ 
+   if (getDerived().AlwaysRebuild() ||
+       PointeeType != TL.getPointeeLoc().getType()) {
+-    Result = getDerived().RebuildPointerType(PointeeType, TL.getSigilLoc());
++    Result =
++        TL.getTypePtr()->isManagedHandle()
++            ? SemaRef.Context.getPointerType(PointeeType, true)
++            : getDerived().RebuildPointerType(PointeeType, TL.getSigilLoc());
+     if (Result.isNull())
+       return QualType();
+   }
+@@ -14780,6 +14783,11 @@ TreeTransform<Derived>::TransformCXXNamedCastExpr(CXXNamedCastExpr *E) {
+       Type == E->getTypeInfoAsWritten() &&
+       SubExpr.get() == E->getSubExpr())
+     return E;
++  if (E->getCastKind() == CK_WinRTChecked)
++    return SemaRef.BuildCXXNamedCast(
++        E->getOperatorLoc(), tok::identifier, Type, SubExpr.get(),
++        E->getAngleBrackets(),
++        SourceRange(E->getAngleBrackets().getEnd(), E->getRParenLoc()));
+   return getDerived().RebuildCXXNamedCastExpr(
+       E->getOperatorLoc(), E->getStmtClass(), E->getAngleBrackets().getBegin(),
+       Type, E->getAngleBrackets().getEnd(),
+diff --git a/clang/test/Driver/Inputs/winrt-metadata.py b/clang/test/Driver/Inputs/winrt-metadata.py
+index f34a969a..58fe4a34 100644
+--- a/clang/test/Driver/Inputs/winrt-metadata.py
++++ b/clang/test/Driver/Inputs/winrt-metadata.py
+@@ -22,17 +22,39 @@ def metadata(method):
+ 
+     module = pack("5H", 0, name("sample.winmd"), 1, 0, 0)
+     namespace = name("Sample")
++    delegate = pack("3H", 0, name("MulticastDelegate"), name("System"))
+     typedefs = b"".join([
+         pack("I5H", 0, name("<Module>"), 0, 0, 1, 1),
+         pack("I5H", 0x4001, name("Base"), namespace, 0, 1, 1),
+         pack("I5H", 0x4001, name("Widget"), namespace, 2 << 2, 1, 2),
++        pack("I5H", 0x40A1, name("IBox`1"), namespace, 0, 1, 2),
++        pack("I5H", 0x4101, name("Handler"), namespace, 5, 1, 3),
++        pack("I5H", 0x4001, name("Notifier"), namespace, 0, 1, 4),
++        pack("I5H", 0x4101, name("String"), name("Platform"), 0, 1, 6),
+     ])
+     # HASTHIS, one parameter, int32 return, int32 argument (ECMA-335 II.23.2).
+-    blobs = bytes([0, 4, 0x20, 1, 8, 8])
++    blobs = bytes([0, 4, 0x20, 1, 8, 8, 4, 0x20, 0, 0x13, 0])
+     methods = pack("I5H", 0, 3, 6, name(method), 1, 1)
+-    valid = (1 << 0) | (1 << 2) | (1 << 6)
+-    tables = pack("IBBBBQQ3I", 0, 2, 0, 0, 1, valid, 0, 1, 3, 1)
+-    streams = [(b"#~", tables + module + typedefs + methods),
++    methods += pack("I5H", 0, 3, 0xDC6, name("get_Value"), 6, 1)
++    def signature(*octets):
++        nonlocal blobs
++        offset = len(blobs)
++        blobs += bytes([len(octets), *octets])
++        return offset
++
++    methods += pack("I5H", 0, 3, 0xc6, name("Invoke"), signature(0x20, 1, 1, 8), 1)
++    methods += pack("I5H", 0, 3, 0x886, name("add_Changed"), signature(0x20, 1, 8, 0x12, 20), 1)
++    methods += pack("I5H", 0, 3, 0x886, name("remove_Changed"), signature(0x20, 1, 1, 8), 1)
++    event_map = pack("2H", 6, 1)
++    event = pack("3H", 0, name("Changed"), 5 << 2)
++    semantics = pack("6H", 8, 4, 2, 16, 5, 2)
++    param = pack("4H", 0, 0, 4 << 1, name("T"))
++    rows = [(0, 1, module), (1, 1, delegate), (2, 7, typedefs), (6, 5, methods),
++            (18, 1, event_map), (20, 1, event), (24, 2, semantics), (42, 1, param)]
++    valid = sum(1 << number for number, _, _ in rows)
++    tables = pack("IBBBBQQ", 0, 2, 0, 0, 1, valid, 0)
++    tables += b"".join(pack("I", count) for _, count, _ in rows)
++    streams = [(b"#~", tables + b"".join(data for _, _, data in rows)),
+                (b"#Strings", bytes(strings)), (b"#Blob", blobs),
+                (b"#GUID", bytes(range(16)))]
+     version = align4(b"WindowsRuntime 1.4\0")
+diff --git a/clang/test/Driver/winrt-checked-cast.cpp b/clang/test/Driver/winrt-checked-cast.cpp
+new file mode 100644
+index 00000000..1f48e03e
+--- /dev/null
++++ b/clang/test/Driver/winrt-checked-cast.cpp
+@@ -0,0 +1,15 @@
++// RUN: %clang_cl --target=x86_64-pc-windows-msvc /std:c++17 /Zs /ZW -Xclang -verify -- %s
++
++ref class Base {};
++ref class Child : public Base { public: int method(); };
++ref class Other {};
++Child^ f(Base^ b) { return safe_cast<Child^>(b); }
++int call(Base^ b) { return safe_cast<Child^>(b)->method(); }
++template<class T> T coerce(Base^ b) { return safe_cast<T>(b); }
++Child^ fromTemplate(Base^ b) { return coerce<Child^>(b); }
++int* err(Base^ b) { return safe_cast<int*>(b); } // expected-error {{safe_cast cannot convert}}
++Other^ unrelated(Base^ b) { return safe_cast<Other^>(b); } // expected-error {{safe_cast cannot convert}}
++
++static_assert(__is_win_class(Child));
++static_assert(!__is_win_class(Child^));
++static_assert(__is_value_class(int));
+diff --git a/clang/test/Driver/winrt-metadata.cpp b/clang/test/Driver/winrt-metadata.cpp
+index 8cdad08..f3a9330 100644
+--- a/clang/test/Driver/winrt-metadata.cpp
++++ b/clang/test/Driver/winrt-metadata.cpp
+@@ -1,6 +1,7 @@
+ // RUN: rm -rf %t.dir && mkdir %t.dir
+ // RUN: %python %S/Inputs/winrt-metadata.py %t.dir/sample.winmd
+ // RUN: %clang_cl --target=x86_64-pc-windows-msvc /Zs /ZW /AI%t.dir /FUsample.winmd -Xclang -verify -- %s
++// RUN: %clang_cl --target=i686-pc-windows-msvc /std:c++17 /Zs /ZW /ZW:nostdlib /AI%t.dir /FUsample.winmd -Xclang -verify -- %s
+ // RUN: echo invalid > %t.dir/bad.winmd
+ // RUN: echo // > %t.dir/empty.cpp
+ // RUN: not %clang_cl --target=x86_64-pc-windows-msvc /Zs /ZW /AI%t.dir /FUbad.winmd -- %t.dir/empty.cpp 2>&1 | FileCheck --check-prefix=INVALID %s
+@@ -11,3 +12,31 @@ int read(Sample::Widget^ w) {
+   w->Missing(); // expected-error {{no member named 'Missing'}}
+   return w->Ping(1);
+ }
++
++int unbox(Sample::IBox<int>^ value) {
++  static_assert(__is_same(decltype(value->Value), int), "type parameter substitution");
++  return value->get_Value();
++}
++
++ref class Receiver {
++public:
++  void handle(int);
++  void bind(Sample::Notifier^ source) {
++    static_assert(__is_same(decltype(this), Receiver^), "receiver");
++    auto handler = ref new Sample::Handler(this, &Receiver::handle);
++    auto token = source->Changed += handler;
++    static_assert(__is_same(decltype(token), int), "event registration token");
++    source->Changed -= token;
++    source->Changed = token; // expected-error {{requires '+=' or '-='}}
++  }
++};
++
++Platform::String^ literal() { return "hello"; }
++Platform::String^ pointer(const char *p) { return p; } // expected-error {{cannot initialize}}
++
++ref class Label {
++public:
++  property Platform::String^ Text;
++};
++void setLabel(Label^ label) { label->Text = "text"; }
++Sample::Widget^ downcast(Sample::Base^ base) { return dynamic_cast<Sample::Widget^>(base); }
+diff --git a/clang/test/Driver/winrt-properties.cpp b/clang/test/Driver/winrt-properties.cpp
+new file mode 100644
+index 0000000..a318dfd
+--- /dev/null
++++ b/clang/test/Driver/winrt-properties.cpp
+@@ -0,0 +1,77 @@
++// RUN: %clang_cl --target=x86_64-pc-windows-msvc /std:c++17 /Zs /ZW -Xclang -verify -- %s
++
++struct Number {
++  static int get(int) { return 1; }
++};
++
++ref class Meter {
++  int value;
++internal:
++  property int Trivial;
++public:
++  property int Number { int get() { return value; } void set(int n) { value = n; } }
++  property int ReadOnly { int get(); }
++  int readImplicit() { return Number::get(); }
++  int readWithLocal() {
++    int Number = 0;
++    return Number::get() + Number;
++  }
++  int readWithParameter(int Number) { return Number::get() + Number; }
++  int readWithShadowedAccessor() {
++    auto get_Number = [] { return nullptr; };
++    return Number::get();
++  }
++  int readShadow() {
++    struct Number { static int get(int) { return 1; } };
++    int Number = 0;
++    return Number::get(Number);
++  }
++};
++int Meter::ReadOnly::get() { return Number; }
++int read(Meter^ m) {
++  m->Trivial = m->Number;
++  m->Number = 4;
++  m->ReadOnly = 0; // expected-error {{no setter}}
++  m->Number::set(5);
++  return m->ReadOnly::get() + m->Meter::Number::get();
++}
++
++ref class Settings {
++public:
++  static property int Count { int get() { return 4; } void set(int n) {} }
++};
++int readStatic() { Settings::Count = 2; return Settings::Count; }
++
++ref class BaseProperty {
++public:
++  property int Number { int get() { return 1; } }
++};
++
++ref class IntermediateMethod : public BaseProperty {
++  int Number() { return 0; }
++};
++
++ref class DerivedProperty : public IntermediateMethod {
++public:
++  int read() { return Number::get(); }
++};
++
++struct NativeName {
++  static char *get() { return nullptr; }
++};
++
++struct NativeProperty {
++  int getNumber() { return 1; }
++
++  __declspec(property(get = getNumber)) int NativeName;
++
++  char *read(int NativeName) { return NativeName::get(); }
++};
++
++value struct ValueProperty {
++  int value;
++
++private:
++  property int Number { int get() { return 1; } }
++  int read(int Number) { return Number::get(); }
++};

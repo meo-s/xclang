@@ -1,0 +1,112 @@
+diff --git a/clang/include/clang/Sema/SemaInternal.h b/clang/include/clang/Sema/SemaInternal.h
+index 8f6041b5..686b1cac 100644
+--- a/clang/include/clang/Sema/SemaInternal.h
++++ b/clang/include/clang/Sema/SemaInternal.h
+@@ -47,6 +47,17 @@ inline bool DeclAttrsMatchCUDAMode(const LangOptions &LangOpts, Decl *D) {
+   return isDeviceSideDecl == LangOpts.CUDAIsDevice;
+ }
+ 
++/// The Windows SDK forward-declares COM coclasses with a typedef of the
++/// identically named class. MSVC permits a value declaration to hide it.
++inline bool isTypedefOfSameNamedTag(const NamedDecl *D) {
++  const auto *TD = dyn_cast_or_null<TypedefDecl>(D);
++  if (!TD || TD->hasAttrs() || TD->getUnderlyingType().hasQualifiers())
++    return false;
++  const auto *Tag = TD->getUnderlyingType()->getAsTagDecl();
++  return Tag && TD->getIdentifier() == Tag->getIdentifier() &&
++         TD->getDeclContext()->Equals(Tag->getDeclContext());
++}
++
+ /// Return a DLL attribute from the declaration.
+ inline InheritableAttr *getDLLAttr(Decl *D) {
+   assert(!(D->hasAttr<DLLImportAttr>() && D->hasAttr<DLLExportAttr>()) &&
+diff --git a/clang/lib/Parse/ParseDecl.cpp b/clang/lib/Parse/ParseDecl.cpp
+index 6262e8b2..03ff29d3 100644
+--- a/clang/lib/Parse/ParseDecl.cpp
++++ b/clang/lib/Parse/ParseDecl.cpp
+@@ -3514,6 +3514,14 @@ void Parser::ParseDeclarationSpecifiers(
+     case tok::l_square:
+       if (!isAllowedCXX11AttributeSpecifier())
+         goto DoneWithDeclSpec;
++      // cl permits a declaration attribute between the type and the name.
++      // Leave it for ParseDeclarator so it appertains to the named entity.
++      if (getLangOpts().MSVCCompat && getLangOpts().CPlusPlus &&
++          DS.hasTypeSpecifier() && NextToken().is(tok::l_square) &&
++          GetLookAheadToken(2).is(tok::identifier) &&
++          GetLookAheadToken(2).getIdentifierInfo()->isStr("deprecated"))
++        goto DoneWithDeclSpec;
++
+ 
+     Attribute:
+       ProhibitAttributes(attrs);
+@@ -4505,6 +4513,13 @@ void Parser::ParseDeclarationSpecifiers(
+       tok::TokenKind Kind = Tok.getKind();
+       ConsumeToken();
+ 
++      if (getLangOpts().MSVCCompat && DSContext == DeclSpecContext::DSC_class &&
++          (Kind == tok::kw_struct || Kind == tok::kw_class) &&
++          !DS.hasTypeSpecifier() && Tok.is(tok::identifier) &&
++          Actions.isCurrentClassName(*Tok.getIdentifierInfo(), getCurScope()) &&
++          isConstructorDeclarator(true, false, DS.isFriendSpecified()))
++        goto DoneWithDeclSpec;
++
+       // These are attributes following class specifiers.
+       // To produce better diagnostic, we parse them when
+       // parsing class specifier.
+@@ -6413,6 +6428,11 @@ void Parser::ParseDeclarator(Declarator &D) {
+   /// This implements the 'declarator' production in the C grammar, then checks
+   /// for well-formedness and issues diagnostics.
+   Actions.runWithSufficientStackSpace(D.getBeginLoc(), [&] {
++    if (getLangOpts().MSVCCompat && getLangOpts().CPlusPlus &&
++        Tok.is(tok::l_square) && NextToken().is(tok::l_square) &&
++        GetLookAheadToken(2).is(tok::identifier) &&
++        GetLookAheadToken(2).getIdentifierInfo()->isStr("deprecated"))
++      MaybeParseCXX11Attributes(D);
+     ParseDeclaratorInternal(D, &Parser::ParseDirectDeclarator);
+   });
+ }
+diff --git a/clang/lib/Sema/SemaDecl.cpp b/clang/lib/Sema/SemaDecl.cpp
+index 6a25a799..6ba0b8f1 100644
+--- a/clang/lib/Sema/SemaDecl.cpp
++++ b/clang/lib/Sema/SemaDecl.cpp
+@@ -6661,7 +6661,9 @@ NamedDecl *Sema::HandleDeclarator(Scope *S, Declarator &D,
+   // (class or enum). In this case, the new declaration will hide the
+   // tag type. Note that this applies to functions, function templates, and
+   // variables, but not to typedefs (C++ [dcl.typedef]p4) or variable templates.
+-  if (Previous.isSingleTagDecl() &&
++  if ((Previous.isSingleTagDecl() ||
++       (getLangOpts().MSVCCompat &&
++        isTypedefOfSameNamedTag(Previous.getAsSingle<TypedefDecl>()))) &&
+       D.getDeclSpec().getStorageClassSpec() != DeclSpec::SCS_typedef &&
+       (TemplateParamLists.size() == 0 || R->isFunctionType()))
+     Previous.clear();
+diff --git a/clang/lib/Sema/SemaLookup.cpp b/clang/lib/Sema/SemaLookup.cpp
+index fe276321..1836da2a 100644
+--- a/clang/lib/Sema/SemaLookup.cpp
++++ b/clang/lib/Sema/SemaLookup.cpp
+@@ -541,7 +541,8 @@ void LookupResult::resolveKind() {
+     //   or enumerator are declared in the same scope (in any order)
+     //   with the same name, the class or enumeration name is hidden
+     //   wherever the object, function, or enumerator name is visible.
+-    if (HideTags && isa<TagDecl>(D)) {
++    if (HideTags && (isa<TagDecl>(D) ||
++                     (getSema().getLangOpts().MSVCCompat && isTypedefOfSameNamedTag(D)))) {
+       bool Hidden = false;
+       for (auto *OtherDecl : Decls) {
+         if (canHideTag(OtherDecl) && !OtherDecl->isInvalidDecl() &&
+diff --git a/clang/test/SemaCXX/msvc-native-declarations.cpp b/clang/test/SemaCXX/msvc-native-declarations.cpp
+new file mode 100644
+--- /dev/null
++++ b/clang/test/SemaCXX/msvc-native-declarations.cpp
+@@ -0,0 +1,11 @@
++// RUN: %clang_cc1 -std=c++20 -fms-compatibility -fsyntax-only -verify %s
++struct WithConstructor {
++  struct WithConstructor() {}
++  struct WithConstructor *self();
++};
++typedef class Operation Operation;
++void Operation(int);
++void call() { Operation(0); }
++class Operation *object;
++extern int [[deprecated]] id; // expected-note {{'id' has been explicitly marked deprecated here}}
++int read() { return id; } // expected-warning {{'id' is deprecated}}

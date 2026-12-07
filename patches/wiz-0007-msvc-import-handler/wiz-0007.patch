@@ -1,0 +1,370 @@
+diff --git a/clang/include/clang/Lex/MicrosoftTypeLibraryImport.h b/clang/include/clang/Lex/MicrosoftTypeLibraryImport.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4baec9782da32917ccce906ffc3bd3b2d4feebd9
+--- /dev/null
++++ b/clang/include/clang/Lex/MicrosoftTypeLibraryImport.h
+@@ -0,0 +1,55 @@
++//===- MicrosoftTypeLibraryImport.h - Native MSVC #import hook ---*- C++
++//-*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CLANG_LEX_MICROSOFTTYPELIBRARYIMPORT_H
++#define LLVM_CLANG_LEX_MICROSOFTTYPELIBRARYIMPORT_H
++
++#include <stddef.h>
++
++namespace clang {
++
++struct MicrosoftTypeLibraryImport {
++  // Valid during Generate. Returns bit 0 for an active macro and bit 1 for a
++  // language keyword.
++  using NameQuery = unsigned char (*)(void *, const char *, size_t);
++
++  void *Context;
++  int (*Generate)(void *Context, const char *Library,
++                  const char *SourceDirectory, const char *Target, bool Angled,
++                  const char *const *SearchDirectories, size_t SearchCount,
++                  size_t ParentCount, const char *const *Attributes,
++                  size_t AttributeCount, void *NameContext,
++                  NameQuery QueryName, unsigned DirectiveLocation,
++                  bool PreludeReady, char **Result, char **Warnings);
++  void (*Free)(char *);
++};
++
++class FileID;
++class Preprocessor;
++struct MicrosoftTypeLibraryImportState;
++
++/// Generate returns zero with a header path, one with a diagnostic, or two
++/// to request MSVC's implicit comdef.h before resolving names.
++class MicrosoftTypeLibraryImportScope {
++  friend class Preprocessor;
++  static void resume(Preprocessor &PP, FileID Exited);
++  MicrosoftTypeLibraryImportState *Previous;
++
++public:
++  explicit MicrosoftTypeLibraryImportScope(MicrosoftTypeLibraryImport Handler);
++  MicrosoftTypeLibraryImportScope(const MicrosoftTypeLibraryImportScope &) =
++      delete;
++  MicrosoftTypeLibraryImportScope &
++  operator=(const MicrosoftTypeLibraryImportScope &) = delete;
++  ~MicrosoftTypeLibraryImportScope();
++};
++
++} // namespace clang
++
++#endif
+diff --git a/clang/lib/Lex/PPDirectives.cpp b/clang/lib/Lex/PPDirectives.cpp
+index c4679473192675f4abb94a8b0d0bf971cd9fb2c5..d4006bd7fe84b005ddb73a06d298ed0ec5d1f44c 100644
+--- a/clang/lib/Lex/PPDirectives.cpp
++++ b/clang/lib/Lex/PPDirectives.cpp
+@@ -24,10 +24,12 @@
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/Basic/TokenKinds.h"
+ #include "clang/Lex/CodeCompletionHandler.h"
++#include "clang/Lex/ExternalPreprocessorSource.h"
+ #include "clang/Lex/HeaderSearch.h"
+ #include "clang/Lex/LexDiagnostic.h"
+ #include "clang/Lex/LiteralSupport.h"
+ #include "clang/Lex/MacroInfo.h"
++#include "clang/Lex/MicrosoftTypeLibraryImport.h"
+ #include "clang/Lex/ModuleLoader.h"
+ #include "clang/Lex/ModuleMap.h"
+ #include "clang/Lex/PPCallbacks.h"
+@@ -37,6 +39,7 @@
+ #include "clang/Lex/Token.h"
+ #include "clang/Lex/VariadicMacroSupport.h"
+ #include "llvm/ADT/ArrayRef.h"
++#include "llvm/ADT/FunctionExtras.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/ScopeExit.h"
+ #include "llvm/ADT/SmallVector.h"
+@@ -2172,6 +2175,133 @@ Preprocessor::getIncludeNextStart(const Token &IncludeNextTok) const {
+   return {Lookup, LookupFromFile};
+ }
+ 
++namespace clang {
++struct MicrosoftTypeLibraryImportState {
++  MicrosoftTypeLibraryImport Handler;
++  Preprocessor *PP = nullptr;
++  FileID Prelude;
++  llvm::unique_function<void()> Resume;
++  bool PreludeEntered = false;
++};
++} // namespace clang
++
++static thread_local MicrosoftTypeLibraryImportState *ImportState;
++
++MicrosoftTypeLibraryImportScope::MicrosoftTypeLibraryImportScope(
++    MicrosoftTypeLibraryImport Handler)
++    : Previous(std::exchange(ImportState, new MicrosoftTypeLibraryImportState{Handler})) {}
++
++MicrosoftTypeLibraryImportScope::~MicrosoftTypeLibraryImportScope() {
++  delete std::exchange(ImportState, Previous);
++}
++
++void MicrosoftTypeLibraryImportScope::resume(Preprocessor &PP, FileID Exited) {
++  if (ImportState && ImportState->PP == &PP && ImportState->Prelude == Exited &&
++      ImportState->Resume) {
++    auto Resume = std::move(ImportState->Resume);
++    Resume();
++  }
++}
++
++static unsigned char queryTypeLibraryName(void *Context, const char *Name,
++                                           size_t Length) {
++  auto &PP = *static_cast<Preprocessor *>(Context);
++  const auto &Identifiers = PP.getIdentifierTable();
++  StringRef Spelling(Name, Length);
++  auto Entry = Identifiers.find(Spelling);
++  auto *II = Entry != Identifiers.end() ? Entry->second : nullptr;
++  if (!II) {
++    if (auto *Lookup = Identifiers.getExternalIdentifierLookup())
++      II = Lookup->get(Spelling);
++  }
++  if (!II)
++    return 0;
++
++  if (II->isOutOfDate()) {
++    if (auto *External = PP.getExternalSource())
++      External->updateOutOfDateIdentifier(*II);
++  }
++
++  return (PP.getMacroDefinition(II) ? 1 : 0) |
++         (II->isKeyword(PP.getLangOpts()) ? 2 : 0);
++}
++
++static int generateTypeLibraryHeader(Preprocessor &PP, SourceLocation HashLoc,
++                                      StringRef Filename, bool Angled,
++                                      ArrayRef<std::string> Attributes,
++                                      SmallString<256> &Path, bool PreludeReady) {
++  FileManager &FM = PP.getFileManager();
++  const SourceManager &SM = PP.getSourceManager();
++  SmallString<256> SourceDirectory;
++  SmallVector<std::string> Directories;
++  for (SourceLocation Loc = HashLoc; Loc.isValid();) {
++    FileID ID = SM.getFileID(SM.getExpansionLoc(Loc));
++    if (auto Entry = SM.getFileEntryRefForID(ID)) {
++      SmallString<256> Source(Entry->getName());
++      FM.makeAbsolutePath(Source);
++      StringRef Directory = llvm::sys::path::parent_path(Source);
++      if (SourceDirectory.empty())
++        SourceDirectory = Directory;
++      else
++        Directories.push_back(Directory.str());
++    }
++    if (Angled)
++      break;
++    Loc = SM.getIncludeLoc(ID);
++  }
++  size_t ParentCount = Directories.size();
++  const HeaderSearch &HS = PP.getHeaderSearchInfo();
++  for (auto It = Angled ? HS.angled_dir_begin() : HS.quoted_dir_begin();
++       It != HS.search_dir_end(); ++It) {
++    if (It->isNormalDir()) {
++      SmallString<256> Directory(It->getName());
++      FM.makeAbsolutePath(Directory);
++      Directories.push_back(Directory.str().str());
++    }
++  }
++
++  SmallVector<const char *> Search;
++  for (const std::string &Dir : Directories)
++    Search.push_back(Dir.c_str());
++  SmallVector<const char *> Tokens;
++  for (const std::string &Attribute : Attributes)
++    Tokens.push_back(Attribute.c_str());
++
++  const auto &TypeLibraryImport = ImportState->Handler;
++  char *Result = nullptr, *Warnings = nullptr;
++  int Status = TypeLibraryImport.Generate(
++      TypeLibraryImport.Context, Filename.str().c_str(), SourceDirectory.c_str(),
++      PP.getTargetInfo().getTriple().str().c_str(),
++      Angled, Search.data(), Search.size(), ParentCount, Tokens.data(),
++      Tokens.size(), &PP, queryTypeLibraryName, HashLoc.getRawEncoding(),
++      PreludeReady, &Result, &Warnings);
++  llvm::scope_exit Release([&] {
++    if (Result)
++      TypeLibraryImport.Free(Result);
++    if (Warnings)
++      TypeLibraryImport.Free(Warnings);
++  });
++  if (Warnings) {
++    SmallVector<StringRef> Lines;
++    StringRef(Warnings).split(Lines, '\n', -1, false);
++    for (StringRef Line : Lines) {
++      auto Level = Line.consume_front("error: ") ? DiagnosticsEngine::Error
++                                                 : DiagnosticsEngine::Warning;
++      PP.Diag(HashLoc, PP.getDiagnostics().getCustomDiagID(Level, "%0")) << Line;
++    }
++  }
++  if (Status == 2 && !PreludeReady)
++    return 2;
++  if (Status || !Result || !*Result) {
++    PP.Diag(HashLoc, PP.getDiagnostics().getCustomDiagID(
++                         DiagnosticsEngine::Error, "MSVC #import: %0"))
++        << (Result && *Result ? Result : "no header returned");
++    return 1;
++  }
++  Path.assign(Result, Result + std::strlen(Result));
++  return 0;
++}
++
+ static bool prepareMicrosoftTypeLibraryImport(Preprocessor &PP,
+                                               Token &FilenameTok,
+                                               SourceLocation &EndLoc) {
+@@ -2250,47 +2380,97 @@ void Preprocessor::HandleIncludeDirective(SourceLocation HashLoc,
+     return;
+   }
+ 
+-  // Verify that there is nothing after the filename, other than EOD.  Note
+-  // that we allow macros that expand to nothing after the filename, because
+-  // this falls into the category of "#include pp-tokens new-line" specified
+-  // in C99 6.10.2p4.
++  auto Enter = [this, HashLoc, LookupFrom, LookupFromFile](
++                   Token &IncludeTok, Token &FilenameTok, SourceLocation EndLoc) {
++    auto Action = HandleHeaderIncludeOrImport(HashLoc, IncludeTok, FilenameTok,
++                                              EndLoc, LookupFrom, LookupFromFile);
++    switch (Action.Kind) {
++    case ImportAction::None:
++    case ImportAction::SkippedModuleImport:
++      break;
++    case ImportAction::ModuleBegin:
++      EnterAnnotationToken(SourceRange(HashLoc, EndLoc),
++                           tok::annot_module_begin, Action.ModuleForHeader);
++      break;
++    case ImportAction::HeaderUnitImport:
++      EnterAnnotationToken(SourceRange(HashLoc, EndLoc), tok::annot_header_unit,
++                           Action.ModuleForHeader);
++      break;
++    case ImportAction::ModuleImport:
++      EnterAnnotationToken(SourceRange(HashLoc, EndLoc),
++                           tok::annot_module_include, Action.ModuleForHeader);
++      break;
++    case ImportAction::Failure:
++      assert(TheModuleLoader.HadFatalFailure &&
++             "This should be an early exit only to a fatal error");
++      TheModuleLoader.HadFatalFailure = true;
++      IncludeTok.setKind(tok::eof);
++      CurLexer->cutOffLexing();
++      return;
++    }
++  };
++
+   SourceLocation EndLoc;
+   if (!LangOpts.ObjC &&
+       IncludeTok.getIdentifierInfo()->getPPKeywordID() == tok::pp_import &&
+       LangOpts.hasMicrosoftComponentFeature("ms_native_cl")) {
++    if (ImportState) {
++      SmallVector<std::string> Attributes;
++      Token Tok;
++      for (Lex(Tok); Tok.isNot(tok::eod); Lex(Tok))
++        Attributes.push_back(getSpelling(Tok));
++      EndLoc = Tok.getLocation();
++
++      SmallString<128> Spelling;
++      StringRef Filename = getSpelling(FilenameTok, Spelling);
++      bool Angled = GetIncludeFilenameSpelling(FilenameTok.getLocation(), Filename);
++      if (Filename.empty())
++        return;
++      auto Generate = [this, HashLoc, IncludeTok, FilenameTok, EndLoc, Enter,
++                       Filename = Filename.str(), Angled,
++                       Attributes = std::move(Attributes)](bool Ready) mutable {
++        SmallString<256> Path;
++        int Status = generateTypeLibraryHeader(*this, HashLoc, Filename, Angled,
++                                               Attributes, Path, Ready);
++        if (!Status) {
++          SourceLocation Loc = FilenameTok.getLocation();
++          FilenameTok.setFlagValue(Token::NeedsCleaning, false);
++          CreateString(("\"" + Path + "\"").str(), FilenameTok, Loc, Loc);
++          Enter(IncludeTok, FilenameTok, EndLoc);
++        }
++        return Status;
++      };
++
++      if (Generate(ImportState->PreludeEntered || isMacroDefined("_INC_COMDEF")) != 2)
++        return;
++      unsigned Errors = getDiagnostics().getNumErrors();
++      auto *Includer = getCurrentFileLexer();
++      auto Loc = FilenameTok.getLocation();
++      FilenameTok.setFlagValue(Token::NeedsCleaning, false);
++      CreateString("<comdef.h>", FilenameTok, Loc, Loc);
++      Token Include = IncludeTok;
++      Include.setIdentifierInfo(getIdentifierInfo("include"));
++      Enter(Include, FilenameTok, EndLoc);
++      auto *Prelude = getCurrentFileLexer();
++      if (getDiagnostics().getNumErrors() != Errors)
++        return;
++      ImportState->PreludeEntered = true;
++      if (Includer == Prelude) {
++        Generate(true);
++      } else {
++        ImportState->PP = this;
++        ImportState->Prelude = Prelude->getFileID();
++        ImportState->Resume = [Generate = std::move(Generate)]() mutable { Generate(true); };
++      }
++      return;
++    }
+     if (!prepareMicrosoftTypeLibraryImport(*this, FilenameTok, EndLoc))
+       return;
+   } else {
+     EndLoc = CheckEndOfDirective(IncludeTok.getIdentifierInfo()->getNameStart(),
+                                  true);
+   }
+-
+-  auto Action = HandleHeaderIncludeOrImport(HashLoc, IncludeTok, FilenameTok,
+-                                            EndLoc, LookupFrom, LookupFromFile);
+-  switch (Action.Kind) {
+-  case ImportAction::None:
+-  case ImportAction::SkippedModuleImport:
+-    break;
+-  case ImportAction::ModuleBegin:
+-    EnterAnnotationToken(SourceRange(HashLoc, EndLoc),
+-                         tok::annot_module_begin, Action.ModuleForHeader);
+-    break;
+-  case ImportAction::HeaderUnitImport:
+-    EnterAnnotationToken(SourceRange(HashLoc, EndLoc), tok::annot_header_unit,
+-                         Action.ModuleForHeader);
+-    break;
+-  case ImportAction::ModuleImport:
+-    EnterAnnotationToken(SourceRange(HashLoc, EndLoc),
+-                         tok::annot_module_include, Action.ModuleForHeader);
+-    break;
+-  case ImportAction::Failure:
+-    assert(TheModuleLoader.HadFatalFailure &&
+-           "This should be an early exit only to a fatal error");
+-    TheModuleLoader.HadFatalFailure = true;
+-    IncludeTok.setKind(tok::eof);
+-    CurLexer->cutOffLexing();
+-    return;
+-  }
++  Enter(IncludeTok, FilenameTok, EndLoc);
+ }
+ 
+ OptionalFileEntryRef Preprocessor::LookupHeaderIncludeOrImport(
+diff --git a/clang/lib/Lex/PPLexerChange.cpp b/clang/lib/Lex/PPLexerChange.cpp
+index eaca036e50ac14d76efcb50f82ce094967d9bb9c..5d3ceddb2492a921d3065615f940ffeb4298157d 100644
+--- a/clang/lib/Lex/PPLexerChange.cpp
++++ b/clang/lib/Lex/PPLexerChange.cpp
+@@ -16,6 +16,7 @@
+ #include "clang/Lex/HeaderSearch.h"
+ #include "clang/Lex/LexDiagnostic.h"
+ #include "clang/Lex/MacroInfo.h"
++#include "clang/Lex/MicrosoftTypeLibraryImport.h"
+ #include "clang/Lex/Preprocessor.h"
+ #include "clang/Lex/PreprocessorOptions.h"
+ #include "llvm/ADT/StringSwitch.h"
+@@ -528,6 +529,8 @@ bool Preprocessor::HandleEndOfFile(Token &Result, bool isEndOfMacro) {
+       // processing.
+       LeavingPCHThroughHeader = true;
+     } else {
++      if (!isEndOfMacro && ExitedFID.isValid())
++        MicrosoftTypeLibraryImportScope::resume(*this, ExitedFID);
+       // Client should lex another token unless we generated an EOM.
+       return LeavingSubmodule;
+     }

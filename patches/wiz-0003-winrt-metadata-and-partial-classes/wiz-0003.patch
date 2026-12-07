@@ -1,0 +1,1071 @@
+diff --git a/clang/include/clang/Parse/Parser.h b/clang/include/clang/Parse/Parser.h
+index e311bf0..30a78ba 100644
+--- a/clang/include/clang/Parse/Parser.h
++++ b/clang/include/clang/Parse/Parser.h
+@@ -9083,6 +9083,8 @@ private:
+                             bool OuterMightBeMessageSend = false);
+ 
+   ///@}
++private:
++  void prependWinRTTokens(CachedTokens &Tokens);
+ };
+ 
+ } // end namespace clang
+diff --git a/clang/include/clang/Sema/Sema.h b/clang/include/clang/Sema/Sema.h
+index 70582d2f..0551bf7b 100644
+--- a/clang/include/clang/Sema/Sema.h
++++ b/clang/include/clang/Sema/Sema.h
+@@ -15904,6 +15904,12 @@ public:
+   std::optional<uint64_t>
+   ComputeExpansionSize(CXXExpansionStmtPattern *Expansion);
+   ///@}
++
++  struct WinRTPartial {
++    CachedTokens Bases;
++    CachedTokens Members;
++  };
++  llvm::MapVector<const Decl *, WinRTPartial> WinRTPartials;
+ };
+ 
+ DeductionFailureInfo
+diff --git a/clang/include/clang/Serialization/ASTBitCodes.h b/clang/include/clang/Serialization/ASTBitCodes.h
+index 1ddce72b..74f7b681 100644
+--- a/clang/include/clang/Serialization/ASTBitCodes.h
++++ b/clang/include/clang/Serialization/ASTBitCodes.h
+@@ -749,6 +749,8 @@ enum ASTRecordTypes {
+   SUBMODULE_METADATA = 80,
+ 
+   MSCXXABI_EXCEPTION_COPYING_CONSTRUCTORS = 81,
++
++  WINRT_PARTIAL_CLASSES = 82,
+ };
+ 
+ /// Record types used within a source manager block.
+diff --git a/clang/include/clang/Serialization/ModuleFile.h b/clang/include/clang/Serialization/ModuleFile.h
+index 6c47040f..63b7118b 100644
+--- a/clang/include/clang/Serialization/ModuleFile.h
++++ b/clang/include/clang/Serialization/ModuleFile.h
+@@ -574,6 +574,8 @@ public:
+ 
+   /// Dump debugging output for this module.
+   void dump();
++
++  llvm::SmallVector<uint64_t, 0> WinRTPartials;
+ };
+ 
+ } // namespace serialization
+diff --git a/clang/lib/AST/ByteCode/Compiler.cpp b/clang/lib/AST/ByteCode/Compiler.cpp
+index 113bf3c9..8fd60234 100644
+--- a/clang/lib/AST/ByteCode/Compiler.cpp
++++ b/clang/lib/AST/ByteCode/Compiler.cpp
+@@ -4169,6 +4169,8 @@ bool Compiler<Emitter>::VisitCXXInheritedCtorInitExpr(
+ // the part where we initialize an array allocation of dynamic size.
+ template <class Emitter>
+ bool Compiler<Emitter>::VisitCXXNewExpr(const CXXNewExpr *E) {
++  if (E->getType()->castAs<PointerType>()->isManagedHandle())
++    return false;
+   assert(classifyPrim(E->getType()) == PT_Ptr);
+   const Expr *Init = E->getInitializer();
+   QualType ElementType = E->getAllocatedType();
+diff --git a/clang/lib/AST/ExprConstant.cpp b/clang/lib/AST/ExprConstant.cpp
+index 120af89a..b49d2314 100644
+--- a/clang/lib/AST/ExprConstant.cpp
++++ b/clang/lib/AST/ExprConstant.cpp
+@@ -10835,6 +10835,8 @@ static bool EvaluateArrayNewConstructExpr(EvalInfo &Info, LValue &This,
+                                           QualType AllocType);
+ 
+ bool PointerExprEvaluator::VisitCXXNewExpr(const CXXNewExpr *E) {
++  if (E->getType()->castAs<PointerType>()->isManagedHandle())
++    return false;
+   if (!Info.getLangOpts().CPlusPlus20)
+     Info.CCEDiag(E, diag::note_constexpr_new);
+ 
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 16eb4aa7..00b13dc2 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -8832,6 +8832,27 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
+       if (StringRef(A->getValue()).empty()) {
+         CmdArgs.append({"-fmodule-feature", "ms_cxx_cx",
+                         "-D__cplusplus_winrt=201009L"});
++        auto SearchDirs = Args.getAllArgValues(options::OPT__SLASH_AI);
++        for (const Arg *Ref : Args.filtered(options::OPT__SLASH_FU)) {
++          StringRef File = Ref->getValue();
++          if (!File.ends_with_insensitive(".winmd"))
++            continue;
++          SmallString<256> Path(File);
++          auto &FS = getToolChain().getVFS();
++          if (llvm::sys::path::is_relative(Path) && !FS.exists(Path)) {
++            for (const auto &Dir : SearchDirs) {
++              SmallString<256> Candidate(Dir);
++              llvm::sys::path::append(Candidate, File);
++              if (FS.exists(Candidate)) {
++                Path = Candidate;
++                break;
++              }
++            }
++          }
++          (void)FS.makeAbsolute(Path);
++          CmdArgs.append({"-include", Args.MakeArgString(Path)});
++          Ref->claim();
++        }
+         A->claim();
+       }
+     }
+diff --git a/clang/lib/Lex/PPLexerChange.cpp b/clang/lib/Lex/PPLexerChange.cpp
+index b44bf2c..eaca036 100644
+--- a/clang/lib/Lex/PPLexerChange.cpp
++++ b/clang/lib/Lex/PPLexerChange.cpp
+@@ -93,7 +93,14 @@ bool Preprocessor::EnterSourceFile(FileID FID, ConstSearchDirIterator CurDir,
+ 
+   auto TheLexer =
+       std::make_unique<Lexer>(FID, *InputFile, *this, IsFirstIncludeOfFile);
+-  if (GetDependencyDirectives && FID != PredefinesFileID)
++  // The frontend imports forced WinMD inputs as metadata. Enter their file
++  // IDs normally so dependency collectors and PCH validation see the input.
++  if (getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++      InputFile->getBufferIdentifier().ends_with_insensitive(".winmd") &&
++      llvm::is_contained(getPreprocessorOpts().Includes,
++                         InputFile->getBufferIdentifier()))
++    TheLexer->cutOffLexing();
++  else if (GetDependencyDirectives && FID != PredefinesFileID)
+     if (OptionalFileEntryRef File = SourceMgr.getFileEntryRefForID(FID))
+       if (auto MaybeDepDirectives = (*GetDependencyDirectives)(*File))
+         TheLexer->DepDirectives = *MaybeDepDirectives;
+diff --git a/clang/lib/Parse/ParseDecl.cpp b/clang/lib/Parse/ParseDecl.cpp
+index 35ed1e8..e2fc947 100644
+--- a/clang/lib/Parse/ParseDecl.cpp
++++ b/clang/lib/Parse/ParseDecl.cpp
+@@ -3427,7 +3427,16 @@ void Parser::ParseDeclarationSpecifiers(
+     SourceLocation Loc = Tok.getLocation();
+ 
+     if (getLangOpts().hasMicrosoftComponentTypes() && !DS.hasTypeSpecifier()) {
+-      unsigned I = Tok.isOneOf(tok::kw_public, tok::kw_private) ? 1 : 0;
++      bool Partial = Tok.is(tok::identifier) &&
++                     Tok.getIdentifierInfo()->isStr("partial") &&
++                     getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx");
++      unsigned I = Partial || Tok.isOneOf(tok::kw_public, tok::kw_private);
++      if (I && !Partial && getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++          GetLookAheadToken(1).is(tok::kw_enum) &&
++          GetLookAheadToken(2).isOneOf(tok::kw_class, tok::kw_struct)) {
++        ConsumeToken();
++        continue;
++      }
+       const Token &Head = I ? GetLookAheadToken(I) : Tok;
+       const IdentifierInfo *II = Head.is(tok::identifier) ? Head.getIdentifierInfo() : nullptr;
+       if (II && (II->isStr("ref") || II->isStr("value") || II->isStr("interface")) &&
+@@ -3438,13 +3447,61 @@ void Parser::ParseDeclarationSpecifiers(
+         ConsumeToken();
+         auto Kind = Tok.getKind();
+         auto ClassLoc = ConsumeToken();
++        std::optional<Sema::WinRTPartial> Fragment;
++        if (Partial && Tok.is(tok::identifier) &&
++            NextToken().isOneOf(tok::colon, tok::l_brace)) {
++          Fragment.emplace();
++          Token Name = Tok;
++          ConsumeToken();
++          if (Tok.is(tok::colon) &&
++              !ConsumeAndStoreUntil(tok::l_brace, Fragment->Bases, true,
++                                    false)) {
++            Diag(Tok, diag::err_expected) << tok::l_brace;
++            return;
++          }
++          auto Open = ConsumeBrace();
++          if (!ConsumeAndStoreUntil(tok::r_brace, Fragment->Members, false,
++                                    false)) {
++            Diag(Tok, diag::err_expected) << tok::r_brace;
++            return;
++          }
++          auto Close = ConsumeBrace();
++          // An access label in one part does not change the next part's
++          // default.
++          Token Label, Colon;
++          Label.startToken();
++          Label.setKind(Kind == tok::kw_class ? tok::kw_private
++                                              : tok::kw_public);
++          Label.setLocation(Open);
++          Colon.startToken();
++          Colon.setKind(tok::colon);
++          Colon.setLocation(Close);
++          Fragment->Members.push_back(Label);
++          Fragment->Members.push_back(Colon);
++          PP.EnterToken(Tok, true);
++          Tok = Name;
++        }
+         ParsedAttributes Attributes(AttrFactory);
+         ParseClassSpecifier(Kind, ClassLoc, DS, TemplateInfo, AS, EnteringContext,
+                             DSContext, Attributes);
+-        if (DeclSpec::isDeclRep(DS.getTypeSpecType()))
+-          if (Decl *Record = DS.getRepAsDecl())
+-            Record->addAttr(AnnotateAttr::CreateImplicit(Actions.Context, Annotation,
+-                                                         nullptr, 0));
++        if (Fragment && DeclSpec::isDeclRep(DS.getTypeSpecType())) {
++          if (Decl *Record = DS.getRepAsDecl()) {
++            if (auto *Tag = dyn_cast<TagDecl>(Record);
++                Tag && Tag->getDefinition()) {
++              Diag(ClassLoc, Actions.getDiagnostics().getCustomDiagID(
++                                 DiagnosticsEngine::Error,
++                                 "partial definition follows the full "
++                                 "definition of %0"))
++                  << Tag;
++            } else {
++              auto &Parts = Actions.WinRTPartials[Record->getCanonicalDecl()];
++              if (!Parts.Bases.empty() && !Fragment->Bases.empty())
++                Fragment->Bases.front().setKind(tok::comma);
++              llvm::append_range(Parts.Bases, Fragment->Bases);
++              llvm::append_range(Parts.Members, Fragment->Members);
++            }
++          }
++        }
+         continue;
+       }
+     }
+diff --git a/clang/lib/Parse/ParseDeclCXX.cpp b/clang/lib/Parse/ParseDeclCXX.cpp
+index d7a9c72..dd4993b 100644
+--- a/clang/lib/Parse/ParseDeclCXX.cpp
++++ b/clang/lib/Parse/ParseDeclCXX.cpp
+@@ -3496,6 +3496,16 @@ Parser::DeclGroupPtrTy Parser::ParseCXXClassMemberDeclarationWithPragmas(
+   }
+ }
+ 
++void Parser::prependWinRTTokens(CachedTokens &Tokens) {
++  if (Tokens.empty())
++    return;
++  Tokens.push_back(Tok);
++  auto Copy = std::make_unique<Token[]>(Tokens.size());
++  llvm::copy(Tokens, Copy.get());
++  PP.EnterTokenStream(std::move(Copy), Tokens.size(), true, true);
++  PP.Lex(Tok);
++}
++
+ void Parser::ParseCXXMemberSpecification(SourceLocation RecordLoc,
+                                          SourceLocation AttrFixitLoc,
+                                          ParsedAttributes &Attrs,
+@@ -3621,6 +3631,18 @@ void Parser::ParseCXXMemberSpecification(SourceLocation RecordLoc,
+     }
+   }
+ 
++  Sema::WinRTPartial Parts;
++  auto &WinRTPartials = Actions.WinRTPartials;
++  if (TagDecl && !WinRTPartials.empty()) {
++    auto It = WinRTPartials.find(TagDecl->getCanonicalDecl());
++    if (It != WinRTPartials.end()) {
++      Parts = std::move(It->second);
++      WinRTPartials.erase(It);
++      if (!Parts.Bases.empty() && Tok.is(tok::colon))
++        Tok.setKind(tok::comma);
++      prependWinRTTokens(Parts.Bases);
++    }
++  }
+   if (Tok.is(tok::colon)) {
+     ParseScope InheritanceScope(this, getCurScope()->getFlags() |
+                                           Scope::ClassInheritanceScope);
+@@ -3669,6 +3691,7 @@ void Parser::ParseCXXMemberSpecification(SourceLocation RecordLoc,
+   assert(Tok.is(tok::l_brace));
+   BalancedDelimiterTracker T(*this, tok::l_brace);
+   T.consumeOpen();
++  prependWinRTTokens(Parts.Members);
+ 
+   if (TagDecl)
+     Actions.ActOnStartCXXMemberDeclarations(getCurScope(), TagDecl, FinalLoc,
+diff --git a/clang/lib/Sema/CMakeLists.txt b/clang/lib/Sema/CMakeLists.txt
+index ef729e22..6565acfe 100644
+--- a/clang/lib/Sema/CMakeLists.txt
++++ b/clang/lib/Sema/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(LLVM_LINK_COMPONENTS
+   FrontendHLSL
+   FrontendOpenMP
+   MC
++  Object
+   Support
+   TargetParser
+   )
+@@ -99,6 +100,7 @@ add_clang_library(clangSema
+   SemaType.cpp
+   SemaTypeTraits.cpp
+   SemaWasm.cpp
++  SemaWinRT.cpp
+   SemaX86.cpp
+   TypeLocBuilder.cpp
+ 
+diff --git a/clang/lib/Sema/Sema.cpp b/clang/lib/Sema/Sema.cpp
+index 5a7dfb1b..24cebc65 100644
+--- a/clang/lib/Sema/Sema.cpp
++++ b/clang/lib/Sema/Sema.cpp
+@@ -369,6 +369,10 @@ void Sema::addImplicitTypedef(StringRef Name, QualType T) {
+     PushOnScopeChains(Context.buildImplicitTypedef(T, Name), TUScope);
+ }
+ 
++namespace clang {
++void importWinRTMetadata(Sema &S);
++}
++
+ void Sema::Initialize() {
+   // Create BuiltinVaListDecl *before* ExternalSemaSource::InitializeSema(this)
+   // because during initialization ASTReader can emit globals that require
+@@ -394,6 +398,9 @@ void Sema::Initialize() {
+   if (!TUScope)
+     return;
+ 
++  if (getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx"))
++    importWinRTMetadata(*this);
++
+   // Initialize predefined 128-bit integer types, if needed.
+   if (Context.getTargetInfo().hasInt128Type() ||
+       (Context.getAuxTargetInfo() &&
+diff --git a/clang/lib/Sema/SemaWinRT.cpp b/clang/lib/Sema/SemaWinRT.cpp
+new file mode 100644
+index 0000000..5792f81
+--- /dev/null
++++ b/clang/lib/Sema/SemaWinRT.cpp
+@@ -0,0 +1,554 @@
++//===--- SemaWinRT.cpp - Import Windows Runtime metadata ------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "clang/AST/Attr.h"
++#include "clang/AST/DeclCXX.h"
++#include "clang/Basic/FileManager.h"
++#include "clang/Lex/Preprocessor.h"
++#include "clang/Lex/PreprocessorOptions.h"
++#include "clang/Sema/Sema.h"
++#include "llvm/ADT/StringMap.h"
++#include "llvm/Object/COFF.h"
++#include "llvm/Support/MathExtras.h"
++#include <array>
++
++using namespace clang;
++using llvm::StringRef;
++namespace {
++
++// ECMA-335 II.24. A zero index is null. Table row indices start at one.
++struct Cursor {
++  StringRef Bytes;
++  bool Good = true;
++  StringRef take(size_t N) {
++    if (N > Bytes.size()) {
++      Good = false;
++      return {};
++    }
++    auto S = Bytes.take_front(N);
++    Bytes = Bytes.drop_front(N);
++    return S;
++  }
++  uint32_t read(unsigned N) {
++    auto S = take(N);
++    uint32_t V = 0;
++    for (unsigned I = 0; I < S.size(); ++I)
++      V |= uint32_t(uint8_t(S[I])) << (8 * I);
++    return V;
++  }
++  uint32_t compressed() {
++    unsigned A = read(1);
++    if (!(A & 128))
++      return A;
++    if ((A & 192) == 128)
++      return ((A & 63) << 8) | read(1);
++    if ((A & 224) == 192) {
++      unsigned B = read(1), C = read(1), D = read(1);
++      return ((A & 31) << 24) | (B << 16) | (C << 8) | D;
++    }
++    Good = false;
++    return 0;
++  }
++};
++struct Metadata {
++  StringRef Strings, Blobs;
++  unsigned Str = 0, Blob = 0, TypeIndex = 0, ScopeIndex = 0;
++  std::array<uint32_t, 64> Count{};
++  std::array<unsigned, 12> Width{};
++  std::array<StringRef, 12> Tables{};
++  llvm::DenseMap<unsigned, llvm::APSInt> Constants;
++  unsigned index(unsigned Table) const { return Count[Table] < 65536 ? 2 : 4; }
++  Cursor row(unsigned T, unsigned ID) const {
++    if (!ID || ID > Count[T])
++      return {{}, false};
++    return {Tables[T].substr(size_t(ID - 1) * Width[T], Width[T])};
++  }
++  StringRef string(Cursor &C) const {
++    unsigned Off = C.read(Str);
++    if (Off >= Strings.size()) {
++      C.Good = false;
++      return {};
++    }
++    auto Tail = Strings.drop_front(Off);
++    size_t End = Tail.find(char(0));
++    if (End == StringRef::npos) {
++      C.Good = false;
++      return {};
++    }
++    return Tail.take_front(End);
++  }
++  Cursor blob(Cursor &C) const {
++    unsigned Off = C.read(Blob);
++    if (Off >= Blobs.size())
++      return {{}, false};
++    Cursor B{Blobs.drop_front(Off)};
++    unsigned N = B.compressed();
++    auto S = B.take(N);
++    return {S, B.Good};
++  }
++  bool parse(llvm::MemoryBufferRef Buffer) {
++    using namespace llvm::object;
++    auto Obj = COFFObjectFile::create(Buffer);
++    if (!Obj) {
++      llvm::consumeError(Obj.takeError());
++      return false;
++    }
++    auto *Dir = (*Obj)->getDataDirectory(14);
++    if (!Dir || Dir->Size < 16)
++      return false;
++    auto rva = [&](unsigned Address, unsigned N) -> StringRef {
++      llvm::ArrayRef<uint8_t> B;
++      if (auto E = (*Obj)->getRvaAndSizeAsBytes(Address, N, B)) {
++        llvm::consumeError(std::move(E));
++        return {};
++      }
++      return StringRef(reinterpret_cast<const char *>(B.data()), B.size());
++    };
++    Cursor CLI{rva(Dir->RelativeVirtualAddress, 16)};
++    CLI.take(8);
++    unsigned Addr = CLI.read(4), Len = CLI.read(4);
++    if (!CLI.Good)
++      return false;
++    StringRef Root = rva(Addr, Len);
++    Cursor H{Root};
++    if (H.take(4) != "BSJB")
++      return false;
++    H.take(8);
++    H.take(llvm::alignTo(uint64_t(H.read(4)), 4));
++    H.take(2);
++    unsigned Streams = H.read(2);
++    StringRef TableStream;
++    for (unsigned I = 0; I < Streams; ++I) {
++      unsigned Off = H.read(4), Size = H.read(4);
++      auto End = H.Bytes.find(char(0));
++      if (End >= 32 || Off > Root.size() || Size > Root.size() - Off)
++        return false;
++      auto Name = H.take(llvm::alignTo(End + 1, 4)).take_front(End);
++      StringRef Data = Root.substr(Off, Size);
++      if (Name == "#Strings")
++        Strings = Data;
++      else if (Name == "#Blob")
++        Blobs = Data;
++      else if (Name == "#~")
++        TableStream = Data;
++    }
++    Cursor T{TableStream};
++    T.take(6);
++    unsigned Flags = T.read(1);
++    T.take(1);
++    uint64_t Mask = T.read(4);
++    Mask |= uint64_t(T.read(4)) << 32;
++    T.take(8);
++    for (unsigned I = 0; I < 64; ++I)
++      if (Mask & (uint64_t(1) << I))
++        Count[I] = T.read(4);
++    Str = Flags & 1 ? 4 : 2;
++    Blob = Flags & 4 ? 4 : 2;
++    unsigned Guid = Flags & 2 ? 4 : 2;
++    TypeIndex = std::max({Count[2], Count[1], Count[27]}) < 16384 ? 2 : 4;
++    ScopeIndex =
++        std::max({Count[0], Count[26], Count[35], Count[1]}) < 16384 ? 2 : 4;
++    unsigned MemberParent =
++        std::max({Count[2], Count[1], Count[26], Count[6], Count[27]}) < 8192
++            ? 2
++            : 4;
++    unsigned ConstParent =
++        std::max({Count[4], Count[8], Count[23]}) < 16384 ? 2 : 4;
++    Width = {2 + Str + 3 * Guid,
++             ScopeIndex + 2 * Str,
++             4 + 2 * Str + TypeIndex + index(4) + index(6),
++             index(4),
++             2 + Str + Blob,
++             index(6),
++             8 + Str + Blob + index(8),
++             index(8),
++             4 + Str,
++             index(2) + TypeIndex,
++             MemberParent + Str + Blob,
++             2 + ConstParent + Blob};
++    for (unsigned I = 0; I < Tables.size(); ++I)
++      Tables[I] = T.take(size_t(Count[I]) * Width[I]);
++    if (!H.Good || !T.Good || Strings.empty() || Blobs.empty())
++      return false;
++    for (unsigned I = 1; I <= Count[11]; ++I) {
++      auto R = row(11, I);
++      unsigned Kind = R.read(2), Owner = R.read(ConstParent);
++      if ((Owner & 3) != 0 || Kind < 4 || Kind > 11)
++        continue;
++      unsigned Size = 1U << ((Kind - 4) / 2);
++      auto Value = blob(R);
++      if (!Value.Good || Value.Bytes.size() != Size)
++        continue;
++      uint64_t Bits = Value.read(std::min(Size, 4U));
++      if (Size == 8)
++        Bits |= uint64_t(Value.read(4)) << 32;
++      Constants.try_emplace(
++          Owner >> 2,
++          llvm::APSInt(llvm::APInt(Size * 8, Bits), (Kind & 1) != 0));
++    }
++    return true;
++  }
++  struct TypeRow {
++    unsigned Flags;
++    StringRef Name, NS;
++    unsigned Extends, Fields, Methods;
++  };
++  TypeRow type(unsigned ID) const {
++    auto R = row(2, ID);
++    unsigned Flags = R.read(4);
++    auto Name = string(R), NS = string(R);
++    unsigned Extends = R.read(TypeIndex);
++    unsigned Fields = R.read(index(4));
++    return {Flags, Name, NS, Extends, Fields, R.read(index(6))};
++  }
++  std::string qualified(unsigned Encoded) const {
++    unsigned ID = Encoded >> 2, Tag = Encoded & 3;
++    if (Tag > 1)
++      return {};
++    auto R = row(Tag == 0 ? 2 : 1, ID);
++    R.take(Tag == 0 ? 4 : ScopeIndex);
++    auto Name = string(R), NS = string(R);
++    if (!R.Good || NS.empty() || Name.empty())
++      return {};
++    return (NS + "." + Name).str();
++  }
++};
++
++bool identifier(StringRef N) {
++  if (N.empty() || (!llvm::isAlpha(N.front()) && N.front() != '_'))
++    return false;
++  return llvm::all_of(N.drop_front(),
++                      [](char C) { return llvm::isAlnum(C) || C == '_'; });
++}
++
++struct Import {
++  Sema &S;
++  ASTContext &C;
++  struct Entry {
++    Metadata *File;
++    unsigned Row;
++    TypeDecl *D;
++    enum { New, Defining, Done } State = New;
++  };
++  llvm::StringMap<Entry> Types;
++  llvm::StringMap<DeclContext *> Namespaces;
++  DeclContext *space(StringRef Name) {
++    DeclContext *Parent = C.getTranslationUnitDecl();
++    size_t Begin = 0;
++    while (Begin < Name.size()) {
++      size_t End = Name.find('.', Begin);
++      auto Prefix = Name.take_front(End);
++      auto Key = Prefix.drop_front(Begin);
++      if (!identifier(Key))
++        return nullptr;
++      if (auto I = Namespaces.find(Prefix); I != Namespaces.end()) {
++        Parent = I->second;
++      } else {
++        auto *Id = &C.Idents.get(Key);
++        NamespaceDecl *NS = nullptr;
++        for (auto *D : Parent->lookup(Id))
++          if ((NS = dyn_cast<NamespaceDecl>(D)))
++            break;
++        if (!NS) {
++          NS = NamespaceDecl::Create(C, Parent, false, {}, {}, Id, nullptr,
++                                     false);
++          NS->setImplicit();
++          if (Parent->isTranslationUnit())
++            S.PushOnScopeChains(NS, S.TUScope);
++          else
++            Parent->addDecl(NS);
++        }
++        Namespaces[Prefix] = Parent = NS;
++      }
++      if (End == StringRef::npos)
++        break;
++      Begin = End + 1;
++    }
++    return Parent;
++  }
++  void declare(Metadata &M) {
++    for (unsigned I = 1; I <= M.Count[2]; ++I) {
++      auto T = M.type(I);
++      if (T.NS.empty() || !identifier(T.Name) || (T.Flags & 7) > 1)
++        continue;
++      auto Name = (T.NS + "." + T.Name).str();
++      if (Types.contains(Name))
++        continue;
++      auto *DC = space(T.NS);
++      if (!DC)
++        continue;
++      auto *Id = &C.Idents.get(T.Name);
++      if (!DC->lookup(Id).empty())
++        continue;
++      TypeDecl *D;
++      if (M.qualified(T.Extends) == "System.Enum") {
++        auto *E =
++            EnumDecl::Create(C, DC, {}, {}, Id, nullptr, true, true, true);
++        E->setIntegerType(C.IntTy);
++        D = E;
++      } else {
++        auto *R = CXXRecordDecl::Create(C, TagTypeKind::Class, DC, {}, {}, Id);
++        bool Value = M.qualified(T.Extends) == "System.ValueType" ||
++                     M.qualified(T.Extends) == "Platform.ValueType";
++        R->addAttr(AnnotateAttr::CreateImplicit(
++            C, Value ? "ms_value" : "ms_ref", nullptr, 0));
++        D = R;
++      }
++      D->setImplicit();
++      DC->addDecl(D);
++      Types.try_emplace(Name, Entry{&M, I, D});
++    }
++  }
++  Entry *find(StringRef N) {
++    if (N == "System.Object")
++      N = "Platform.Object";
++    if (N == "System.String")
++      N = "Platform.String";
++    auto I = Types.find(N);
++    return I == Types.end() ? nullptr : &I->second;
++  }
++  QualType named(StringRef N, bool Handle) {
++    auto *E = find(N);
++    if (!E)
++      return {};
++    auto T = C.getCanonicalTagType(cast<TagDecl>(E->D));
++    return Handle ? C.getPointerType(T, true) : QualType(T);
++  }
++  QualType signature(Cursor &B, Metadata &M) {
++    switch (B.read(1)) {
++    case 1:
++      return C.VoidTy;
++    case 2:
++      return C.BoolTy;
++    case 3:
++      return C.WCharTy;
++    case 4:
++      return C.SignedCharTy;
++    case 5:
++      return C.UnsignedCharTy;
++    case 6:
++      return C.ShortTy;
++    case 7:
++      return C.UnsignedShortTy;
++    case 8:
++      return C.IntTy;
++    case 9:
++      return C.UnsignedIntTy;
++    case 10:
++      return C.LongLongTy;
++    case 11:
++      return C.UnsignedLongLongTy;
++    case 12:
++      return C.FloatTy;
++    case 13:
++      return C.DoubleTy;
++    case 14:
++      return named("Platform.String", true);
++    case 17:
++      return named(M.qualified(B.compressed()), false);
++    case 18:
++      return named(M.qualified(B.compressed()), true);
++    case 28:
++      return named("Platform.Object", true);
++    default:
++      return {};
++    }
++  }
++  struct Property {
++    QualType Type;
++    IdentifierInfo *Get = nullptr, *Set = nullptr;
++  };
++  void method(CXXRecordDecl *R, Metadata &M, unsigned ID,
++              llvm::StringMap<Property> &Properties) {
++    auto Row = M.row(6, ID);
++    Row.take(6);
++    unsigned Flags = Row.read(2);
++    auto N = M.string(Row);
++    if ((Flags & 7) != 6 || !identifier(N))
++      return;
++    auto B = M.blob(Row);
++    unsigned Call = B.read(1);
++    if (Call & ~0x20U)
++      return;
++    unsigned Count = B.compressed();
++    auto Result = signature(B, M);
++    if (Result.isNull() || Count > B.Bytes.size())
++      return;
++    llvm::SmallVector<QualType, 4> Params;
++    for (unsigned I = 0; I < Count; ++I) {
++      auto P = signature(B, M);
++      if (P.isNull() || P->isVoidType())
++        return;
++      Params.push_back(P);
++    }
++    if (!B.Good || !B.Bytes.empty())
++      return;
++    auto *Id = &C.Idents.get(N);
++    auto Ty = C.getFunctionType(Result, Params, {});
++    auto *D =
++        CXXMethodDecl::Create(C, R, {}, DeclarationNameInfo(Id, {}), Ty,
++                              nullptr, Flags & 16 ? SC_Static : SC_None, false,
++                              false, ConstexprSpecKind::Unspecified, {});
++    D->setImplicit();
++    D->setAccess(AS_public);
++    llvm::SmallVector<ParmVarDecl *, 4> Args;
++    for (QualType P : Params) {
++      auto *Param = ParmVarDecl::Create(C, D, {}, {}, nullptr, P, nullptr,
++                                        SC_None, nullptr);
++      Param->setScopeInfo(0, Args.size());
++      Args.push_back(Param);
++    }
++    D->setParams(Args);
++    R->addDecl(D);
++    if (!(Flags & 0x800) || N.size() <= 4)
++      return;
++    if (N.starts_with("get_") && Params.empty() && !Result->isVoidType()) {
++      auto &P = Properties[N.drop_front(4)];
++      P.Type = Result;
++      P.Get = Id;
++    } else if (N.starts_with("put_") && Params.size() == 1 &&
++               Result->isVoidType()) {
++      auto &P = Properties[N.drop_front(4)];
++      P.Type = Params.front();
++      P.Set = Id;
++    }
++  }
++  void defineEnum(EnumDecl *ED, Entry &E) {
++    auto &M = *E.File;
++    unsigned Begin = M.type(E.Row).Fields;
++    unsigned End =
++        E.Row == M.Count[2] ? M.Count[4] + 1 : M.type(E.Row + 1).Fields;
++    if (!Begin || End > M.Count[4] + 1)
++      return;
++    QualType Underlying;
++    for (unsigned J = Begin; J < End; ++J) {
++      auto F = M.row(4, J);
++      F.take(2);
++      if (M.string(F) != "value__")
++        continue;
++      auto B = M.blob(F);
++      if (B.read(1) == 6)
++        Underlying = signature(B, M);
++      break;
++    }
++    if (Underlying.isNull() || !Underlying->isIntegerType())
++      return;
++    ED->startDefinition();
++    ED->setIntegerType(Underlying);
++    unsigned PosBits = 0, NegBits = 0;
++    for (unsigned J = Begin; J < End; ++J) {
++      auto V = M.Constants.find(J);
++      if (V == M.Constants.end())
++        continue;
++      auto F = M.row(4, J);
++      F.take(2);
++      auto N = M.string(F);
++      if (!identifier(N))
++        continue;
++      auto *D = EnumConstantDecl::Create(C, ED, {}, &C.Idents.get(N),
++                                         C.getCanonicalTagType(ED), nullptr,
++                                         V->second);
++      ED->addDecl(D);
++      if (V->second.isNegative())
++        NegBits = std::max(NegBits, V->second.getSignificantBits());
++      else
++        PosBits = std::max(PosBits, V->second.getActiveBits());
++    }
++    ED->completeDefinition(Underlying, Underlying, PosBits, NegBits);
++  }
++  void finish(Entry &E) {
++    auto *R = dyn_cast<CXXRecordDecl>(E.D);
++    if (!R) {
++      defineEnum(cast<EnumDecl>(E.D), E);
++      return;
++    }
++    auto &M = *E.File;
++    auto T = M.type(E.Row);
++    R->startDefinition();
++    if (auto *Parent = find(M.qualified(T.Extends));
++        Parent && Parent->State == Entry::Done) {
++      if (auto *Base = dyn_cast<CXXRecordDecl>(Parent->D)) {
++        auto *Info = C.getTrivialTypeSourceInfo(C.getCanonicalTagType(Base));
++        CXXBaseSpecifier B({}, false, true, AS_public, Info, {});
++        const CXXBaseSpecifier *Ptr = &B;
++        R->setBases(&Ptr, 1);
++      }
++    }
++    unsigned End =
++        E.Row == M.Count[2] ? M.Count[6] + 1 : M.type(E.Row + 1).Methods;
++    llvm::StringMap<Property> Properties;
++    if (T.Methods > 0 && End <= M.Count[6] + 1)
++      for (unsigned I = T.Methods; I < End; ++I)
++        method(R, M, I, Properties);
++    for (auto &It : Properties) {
++      auto *Name = &C.Idents.get(It.getKey());
++      if (!R->lookup(Name).empty())
++        continue;
++      auto &P = It.second;
++      auto *PD = MSPropertyDecl::Create(C, R, {}, Name, P.Type, nullptr, {},
++                                        P.Get, P.Set);
++      PD->setAccess(AS_public);
++      PD->setImplicit();
++      R->addDecl(PD);
++    }
++    R->completeDefinition();
++  }
++  void define(Entry &E) {
++    llvm::SmallVector<Entry *> Chain;
++    Entry *P = &E;
++    while (P && P->State == Entry::New) {
++      P->State = Entry::Defining;
++      Chain.push_back(P);
++      P = find(P->File->qualified(P->File->type(P->Row).Extends));
++    }
++    if (P && P->State == Entry::Defining)
++      S.Diag(SourceLocation(),
++             S.getDiagnostics().getCustomDiagID(
++                 DiagnosticsEngine::Error,
++                 "cyclic base type in Windows Runtime metadata at %0"))
++          << P->D;
++    for (auto *Part : llvm::reverse(Chain)) {
++      finish(*Part);
++      Part->State = Entry::Done;
++    }
++  }
++};
++} // namespace
++
++namespace clang {
++void importWinRTMetadata(Sema &S) {
++  llvm::SmallVector<std::unique_ptr<Metadata>> Files;
++  Import I{S, S.Context, {}, {}};
++  for (const auto &Name : S.PP.getPreprocessorOpts().Includes) {
++    if (!StringRef(Name).ends_with_insensitive(".winmd"))
++      continue;
++    auto File = S.PP.getFileManager().getOptionalFileRef(
++        Name, /*OpenFile=*/true, /*CacheFailure=*/true, /*IsText=*/false);
++    if (!File)
++      continue; // The forced include diagnoses the missing file.
++
++    auto Buffer = S.getSourceManager().getMemoryBufferForFileOrNone(*File);
++    if (!Buffer)
++      continue;
++
++    auto M = std::make_unique<Metadata>();
++    if (!M->parse(*Buffer)) {
++      S.Diag(SourceLocation(),
++             S.getDiagnostics().getCustomDiagID(
++                 DiagnosticsEngine::Error,
++                 "cannot read Windows Runtime metadata from '%0'"))
++          << Name;
++      continue;
++    }
++    I.declare(*M);
++    Files.push_back(std::move(M));
++  }
++  for (auto &It : I.Types)
++    I.define(It.second);
++}
++} // namespace clang
+diff --git a/clang/lib/Serialization/ASTReader.cpp b/clang/lib/Serialization/ASTReader.cpp
+index da0c99e2..bd3ac97f 100644
+--- a/clang/lib/Serialization/ASTReader.cpp
++++ b/clang/lib/Serialization/ASTReader.cpp
+@@ -4555,6 +4555,10 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
+       break;
+     }
+ 
++    case WINRT_PARTIAL_CLASSES:
++      F.WinRTPartials.assign(Record.begin(), Record.end());
++      break;
++
+     case LATE_PARSED_TEMPLATE:
+       LateParsedTemplates.emplace_back(
+           std::piecewise_construct, std::forward_as_tuple(&F),
+@@ -9260,6 +9264,22 @@ void ASTReader::InitializeSema(Sema &S) {
+   SemaObj = &S;
+   S.addExternalSource(this);
+ 
++  if (S.getLangOpts().hasMicrosoftComponentFeature("ms_cxx_cx") &&
++      ModuleMgr.size()) {
++    auto &F = ModuleMgr.getPrimaryModule();
++    auto &Data = F.WinRTPartials;
++    for (unsigned I = 0; I < Data.size();) {
++      auto *D = ReadDecl(F, Data, I);
++      auto &P = S.WinRTPartials[D->getCanonicalDecl()];
++      for (auto *Tokens : {&P.Bases, &P.Members}) {
++        unsigned N = Data[I++];
++        for (unsigned J = 0; J < N; ++J)
++          Tokens->push_back(ReadToken(F, Data, I));
++      }
++    }
++    Data.clear();
++  }
++
+   // Makes sure any declarations that were deserialized "too early"
+   // still get added to the identifier's declaration chains.
+   for (GlobalDeclID ID : PreloadedDeclIDs) {
+diff --git a/clang/lib/Serialization/ASTWriter.cpp b/clang/lib/Serialization/ASTWriter.cpp
+index bbf0fde0..a4dd5c01 100644
+--- a/clang/lib/Serialization/ASTWriter.cpp
++++ b/clang/lib/Serialization/ASTWriter.cpp
+@@ -958,6 +958,7 @@ void ASTWriter::WriteBlockInfoBlock() {
+   RECORD(INTERESTING_IDENTIFIERS);
+   RECORD(UNDEFINED_BUT_USED);
+   RECORD(LATE_PARSED_TEMPLATE);
++  RECORD(WINRT_PARTIAL_CLASSES);
+   RECORD(OPTIMIZE_PRAGMA_OPTIONS);
+   RECORD(MSSTRUCT_PRAGMA_OPTIONS);
+   RECORD(POINTERS_TO_MEMBERS_PRAGMA_OPTIONS);
+@@ -6284,6 +6285,18 @@ ASTFileSignature ASTWriter::WriteASTCore(Sema *SemaPtr, StringRef isysroot,
+     WriteSelectors(*SemaPtr);
+     WriteReferencedSelectorsPool(*SemaPtr);
+     WriteLateParsedTemplates(*SemaPtr);
++    if (!SemaPtr->WinRTPartials.empty()) {
++      RecordData Parts;
++      for (auto &[D, P] : SemaPtr->WinRTPartials) {
++        AddDeclRef(D, Parts);
++        for (auto *Tokens : {&P.Bases, &P.Members}) {
++          Parts.push_back(Tokens->size());
++          for (const Token &Tok : *Tokens)
++            AddToken(Tok, Parts);
++        }
++      }
++      Stream.EmitRecord(WINRT_PARTIAL_CLASSES, Parts);
++    }
+   }
+   WriteIdentifierTable(*PP, SemaPtr ? &SemaPtr->IdResolver : nullptr, isModule);
+   if (SemaPtr) {
+diff --git a/clang/test/Driver/Inputs/winrt-metadata.py b/clang/test/Driver/Inputs/winrt-metadata.py
+new file mode 100644
+index 00000000..f34a969a
+--- /dev/null
++++ b/clang/test/Driver/Inputs/winrt-metadata.py
+@@ -0,0 +1,71 @@
++"""Write a PE32 WinMD containing Sample.Base.Ping(int32) and Sample.Widget : Base."""
++import struct
++import sys
++from pathlib import Path
++
++
++def pack(fmt, *args):
++    return struct.pack("<" + fmt, *args)
++
++
++def align4(data):
++    return data + bytes(-len(data) % 4)
++
++
++def metadata(method):
++    strings = bytearray(1)
++
++    def name(value):
++        offset = len(strings)
++        strings.extend(value.encode() + b"\0")
++        return offset
++
++    module = pack("5H", 0, name("sample.winmd"), 1, 0, 0)
++    namespace = name("Sample")
++    typedefs = b"".join([
++        pack("I5H", 0, name("<Module>"), 0, 0, 1, 1),
++        pack("I5H", 0x4001, name("Base"), namespace, 0, 1, 1),
++        pack("I5H", 0x4001, name("Widget"), namespace, 2 << 2, 1, 2),
++    ])
++    # HASTHIS, one parameter, int32 return, int32 argument (ECMA-335 II.23.2).
++    blobs = bytes([0, 4, 0x20, 1, 8, 8])
++    methods = pack("I5H", 0, 3, 6, name(method), 1, 1)
++    valid = (1 << 0) | (1 << 2) | (1 << 6)
++    tables = pack("IBBBBQQ3I", 0, 2, 0, 0, 1, valid, 0, 1, 3, 1)
++    streams = [(b"#~", tables + module + typedefs + methods),
++               (b"#Strings", bytes(strings)), (b"#Blob", blobs),
++               (b"#GUID", bytes(range(16)))]
++    version = align4(b"WindowsRuntime 1.4\0")
++    root = b"BSJB" + pack("HHII", 1, 1, 0, len(version)) + version
++    root += pack("HH", 0, len(streams))
++    headers, payload = b"", b""
++    start = len(root) + sum(8 + len(align4(key + b"\0")) for key, _ in streams)
++    for key, data in streams:
++        headers += pack("II", start + len(payload), len(data)) + align4(key + b"\0")
++        payload += align4(data)
++    return root + headers + payload
++
++
++def main():
++    md = metadata(sys.argv[2] if len(sys.argv) > 2 else "Ping")
++    cli = pack("IHH4I", 72, 2, 5, 0x2048, len(md), 1, 0) + bytes(48)
++    data = cli + md
++    raw_size = (len(data) + 511) & ~511
++    dos = bytearray(128)
++    dos[:2] = b"MZ"
++    struct.pack_into("<I", dos, 60, len(dos))
++    coff = b"PE\0\0" + pack("HHIIIHH", 0x14c, 1, 0, 0, 0, 224, 0x2102)
++    opt = bytearray(224)
++    struct.pack_into("<H", opt, 0, 0x10b)
++    struct.pack_into("<III", opt, 28, 0x400000, 0x2000, 512)
++    struct.pack_into("<II", opt, 56, 0x4000, 512)
++    struct.pack_into("<I", opt, 92, 16)
++    struct.pack_into("<II", opt, 96 + 14 * 8, 0x2000, len(cli))
++    section = b".text\0\0\0" + pack("IIIIIIHHI", len(data), 0x2000, raw_size,
++                                     512, 0, 0, 0, 0, 0x40000040)
++    Path(sys.argv[1]).write_bytes((dos + coff + opt + section).ljust(512, b"\0")
++                                  + data.ljust(raw_size, b"\0"))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/clang/test/Driver/winrt-metadata.cpp b/clang/test/Driver/winrt-metadata.cpp
+new file mode 100644
+index 0000000..8cdad08
+--- /dev/null
++++ b/clang/test/Driver/winrt-metadata.cpp
+@@ -0,0 +1,13 @@
++// RUN: rm -rf %t.dir && mkdir %t.dir
++// RUN: %python %S/Inputs/winrt-metadata.py %t.dir/sample.winmd
++// RUN: %clang_cl --target=x86_64-pc-windows-msvc /Zs /ZW /AI%t.dir /FUsample.winmd -Xclang -verify -- %s
++// RUN: echo invalid > %t.dir/bad.winmd
++// RUN: echo // > %t.dir/empty.cpp
++// RUN: not %clang_cl --target=x86_64-pc-windows-msvc /Zs /ZW /AI%t.dir /FUbad.winmd -- %t.dir/empty.cpp 2>&1 | FileCheck --check-prefix=INVALID %s
++// INVALID: error: cannot read Windows Runtime metadata from '{{.*}}bad.winmd'
++
++int read(Sample::Widget^ w) {
++  static_assert(__is_same(decltype(w->Ping(1)), int));
++  w->Missing(); // expected-error {{no member named 'Missing'}}
++  return w->Ping(1);
++}
+diff --git a/clang/test/PCH/winrt-partial.cpp b/clang/test/PCH/winrt-partial.cpp
+new file mode 100644
+index 0000000..9093591
+--- /dev/null
++++ b/clang/test/PCH/winrt-partial.cpp
+@@ -0,0 +1,25 @@
++// RUN: split-file %s %t
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++20 -fms-extensions -fmodule-feature ms_cxx_cx -emit-pch -o %t/part.pch -x c++-header %t/part.h
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++20 -fms-extensions -fmodule-feature ms_cxx_cx -include-pch %t/part.pch -verify %t/use.cpp
++// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++20 -fms-extensions -fmodule-feature ms_cxx_cx -include %t/part.h -verify %t/use.cpp
++
++//--- part.h
++namespace UI {
++class Base { public: int inherited; };
++#define MEMBER(name) int name = 14;
++partial ref class Widget : public Base { public: MEMBER(value) };
++}
++namespace Other { partial ref class Widget { public: void other(); }; }
++
++//--- use.cpp
++namespace UI {
++ref class Widget { public: int read() { return value + inherited; } };
++}
++namespace Other { ref class Widget {}; }
++void check(Other::Widget^ w) { w->other(); }
++
++ref class Complete {};
++partial ref class Complete;
++Complete^ stillComplete() { return ref new Complete(); }
++
++partial ref class Complete { public: void extra(); }; // expected-error {{partial definition follows the full definition}}
